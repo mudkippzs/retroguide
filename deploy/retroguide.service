@@ -1,6 +1,8 @@
 # RetroGuide stream server as a host system unit: loopback only, on the census
 # port for RETROGUIDE. Reached at https://retroguide.<tailnet> through
 # `tailscale serve` on the host (census publish), never on the LAN address.
+# Replaces the retroguide-stream user unit on hosts that use it; the schedule
+# timer stays a user unit.
 [Unit]
 Description=RetroGuide stream server (census RETROGUIDE, 127.0.0.1:8723)
 After=network-online.target
@@ -10,7 +12,11 @@ Type=simple
 User=dev
 Group=dev
 WorkingDirectory=/home/dev/Code/tvguide
-ExecStart=/home/dev/Code/tvguide/.venv/bin/python -m tvguide.cli serve --bind 127.0.0.1 --port 8723
+# SELinux forbids init from executing files labelled user_home_t, which covers
+# .venv/bin/python, so run the system interpreter against the venv's packages.
+# The site-packages path must follow the venv's Python version.
+Environment=PYTHONPATH=/home/dev/Code/tvguide:/home/dev/Code/tvguide/.venv/lib/python3.14/site-packages
+ExecStart=/usr/bin/python3.14 -m tvguide.cli serve --bind 127.0.0.1 --port 8723
 Restart=on-failure
 RestartSec=3
 # Transcodes are the point, but they shouldn't starve the host.
