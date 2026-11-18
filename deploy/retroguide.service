@@ -1,0 +1,20 @@
+# RetroGuide stream server as a host system unit: loopback only, on the census
+# port for RETROGUIDE. Reached at https://retroguide.<tailnet> through
+# `tailscale serve` on the host (census publish), never on the LAN address.
+[Unit]
+Description=RetroGuide stream server (census RETROGUIDE, 127.0.0.1:8723)
+After=network-online.target
+
+[Service]
+Type=simple
+User=dev
+Group=dev
+WorkingDirectory=/home/dev/Code/tvguide
+ExecStart=/home/dev/Code/tvguide/.venv/bin/python -m tvguide.cli serve --bind 127.0.0.1 --port 8723
+Restart=on-failure
+RestartSec=3
+# Transcodes are the point, but they shouldn't starve the host.
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

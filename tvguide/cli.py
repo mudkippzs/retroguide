@@ -75,6 +75,8 @@ def cmd_serve(args, cfg, conn):
 
     from .stream import StreamServer
     port = args.port or cfg.stream.port
+    if getattr(args, "bind", None):
+        cfg.stream.bind = args.bind
     server = StreamServer(cfg, port=port)
     url = server.start()
     print(f"RetroGuide streaming on {url}")
@@ -170,6 +172,7 @@ def main(argv: list[str] | None = None) -> int:
 
     sv = sub.add_parser("serve", help="stream the live channels to your LAN browser")
     sv.add_argument("--port", type=int, default=None)
+    sv.add_argument("--bind", default=None, help="address to listen on (default: config stream.bind)")
 
     args = p.parse_args(argv)
     from .logsetup import setup_logging
