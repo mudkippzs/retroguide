@@ -33,6 +33,88 @@ def test_mobile_page_injects_tokens():
     assert "--accent:#36e0c8" in page and "tab-binge" in page
 
 
+def test_desktop_page_labels_air_times():
+    page = web.render_app("cinema")
+    assert "Program start, local clock time" in page
+    assert "Started " in page
+    assert "Ends " in page
+
+
+def test_mobile_page_labels_air_times():
+    page = mobile.render_mobile()
+    assert "Program start, local clock time" in page
+    assert "Started " in page
+    assert "Ends " in page
+
+
+def test_desktop_page_has_binge_mode():
+    page = web.render_app("cinema")
+    assert "id=binge" in page
+    assert "id=bingepanel" in page
+    assert "/api/catalog" in page
+    assert "/api/queue" in page
+    assert "playBinge" in page
+
+
+def test_desktop_page_has_user_mode_and_categories():
+    page = web.render_app("cinema")
+    assert "id=catfilter" in page
+    assert "id=usermode" in page
+    assert "retro_hidden_ch" in page
+    assert "adult-only" in page
+
+
+def test_mobile_page_has_user_mode_and_categories():
+    page = mobile.render_mobile()
+    assert "id=catfilter" in page
+    assert "id=usermode" in page
+    assert "retro_hidden_ch" in page
+
+
+def test_desktop_page_has_timeshift_controls():
+    page = web.render_app("cinema")
+    assert "id=golive" in page
+    assert "id=startover" in page
+    assert "enterTimeshift" in page
+    assert "program_id" in page
+    assert "/static/hls.min.js" in page
+
+
+def test_mobile_page_has_timeshift_controls():
+    page = mobile.render_mobile()
+    assert "id=vb-start" in page
+    assert "id=vb-live" in page
+    assert "enterTimeshift" in page
+
+
+def test_desktop_page_has_audio_output_controls():
+    page = web.render_app("cinema")
+    assert "id=audioout" in page
+    assert "setSinkId" in page
+    assert "selectAudioOutput" in page
+    assert "webkitShowPlaybackTargetPicker" in page
+
+
+def test_mobile_page_has_airplay_control():
+    page = mobile.render_mobile()
+    assert "id=vb-air" in page
+    assert "webkitShowPlaybackTargetPicker" in page
+
+
+def test_desktop_page_has_last_channel_control():
+    page = web.render_app("cinema")
+    assert "id=last" in page
+    assert "retro_prev_ch" in page
+    assert "function lastChannel" in page
+
+
+def test_mobile_page_has_last_channel_control():
+    page = mobile.render_mobile()
+    assert "id=vb-last" in page
+    assert "retro_prev_ch" in page
+    assert "function lastChannel" in page
+
+
 @needs_node
 def test_desktop_page_js_parses(tmp_path):
     js = tmp_path / "web.js"

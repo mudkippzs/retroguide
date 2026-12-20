@@ -76,6 +76,8 @@ class PlayerPanel(QFrame):
     prevProgram = Signal()
     nextProgram = Signal()
     goLive = Signal()
+    startOver = Signal()
+    timeshifted = Signal()
     fullscreenToggled = Signal()
 
     def __init__(self, parent: QWidget | None = None):
@@ -149,14 +151,20 @@ class PlayerPanel(QFrame):
         bar.setSpacing(6)
         self.live_btn = QPushButton("LIVE")
         self.live_btn.setProperty("live", True)
+        self.live_btn.setToolTip("Jump to whatever is airing on this channel now")
         self.live_btn.clicked.connect(self.goLive)
         bar.addWidget(self.live_btn)
+        self.start_btn = QPushButton("START")
+        self.start_btn.setToolTip(
+            "Watch this program from the beginning and leave the live clock")
+        self.start_btn.clicked.connect(self.startOver)
+        bar.addWidget(self.start_btn)
         bar.addStretch()
 
         self.prev_btn = self._tbtn("\u23ee", self.prevProgram.emit)
-        self.back_btn = self._tbtn("\u00ab10", lambda: self.video.seek_relative(-10))
+        self.back_btn = self._tbtn("\u00ab10", self._seek_back)
         self.play_btn = self._tbtn("\u25b6", self.video.toggle_pause, main=True)
-        self.fwd_btn = self._tbtn("10\u00bb", lambda: self.video.seek_relative(10))
+        self.fwd_btn = self._tbtn("10\u00bb", self._seek_fwd)
         self.next_btn = self._tbtn("\u23ed", self.nextProgram.emit)
         for b in (self.prev_btn, self.back_btn, self.play_btn, self.fwd_btn, self.next_btn):
             bar.addWidget(b)
@@ -195,6 +203,8 @@ class PlayerPanel(QFrame):
         self.video.positionChanged.connect(self._on_position)
         self.video.durationChanged.connect(self._on_duration)
         self.video.pausedChanged.connect(self._on_paused)
+        self.video.pausedChanged.connect(
+            lambda paused: self.timeshifted.emit() if paused else None)
 
     def _tbtn(self, text: str, slot, main: bool = False) -> QPushButton:
         b = QPushButton(text)
@@ -295,7 +305,16 @@ class PlayerPanel(QFrame):
         self._toggle_mute()
         self.flash_osd("\U0001f507 MUTED" if self._muted else f"\U0001f50a {self.vol.value()}%")
 
+    def _seek_back(self) -> None:
+        self.timeshifted.emit()
+        self.video.seek_relative(-10)
+
+    def _seek_fwd(self) -> None:
+        self.timeshifted.emit()
+        self.video.seek_relative(10)
+
     def nudge_seek(self, delta: float) -> None:
+        self.timeshifted.emit()
         self.video.seek_relative(delta)
         arrow = "\u23e9" if delta >= 0 else "\u23ea"
         self.flash_osd(f"{arrow} {'+' if delta >= 0 else '-'}{int(abs(delta))}s")
@@ -339,6 +358,7 @@ class PlayerPanel(QFrame):
     def _on_seek_end(self) -> None:
         if self._duration > 0:
             self.video.seek_absolute(self.slider.value() / 1000 * self._duration)
+            self.timeshifted.emit()
         self._seeking = False
 
     def _on_position(self, pos: float) -> None:

@@ -609,14 +609,12 @@ class Scheduler:
                 placed = False
                 if seg.kind == "film":
                     if seg.tag:
-                        # Fresh tagged title → general feature → repeat tagged.
+                        # Tagged film slots stay on-brand. A tiny science or
+                        # standup pool may repeat; it must not leak general
+                        # features onto Higher Learning or Ganja Live.
                         film, dur = self._pick_tagged_film(
                             seg.tag, cursor.timestamp(), used_films,
                             allow_repeat=False)
-                        if film is None:
-                            film, dur = self._pick_film(
-                                used_movies=used_films,
-                                start_ts=cursor.timestamp())
                         if film is None:
                             film, dur = self._pick_tagged_film(
                                 seg.tag, cursor.timestamp(), used_films,
@@ -766,6 +764,14 @@ class Scheduler:
                                                allow_repeat=False)
             if film is not None and self._film_suitable(film, kids=kids):
                 return film, dur
+        # Niche channels do not pad with the general feature pool.
+        if ch_slug in ("science", "standup", "nihon"):
+            for tag in self._channel_tags(ch_slug):
+                film, dur = self._pick_tagged_film(tag, start_ts, used,
+                                                   allow_repeat=True)
+                if film is not None and self._film_suitable(film, kids=kids):
+                    return film, dur
+            return None, 0.0
         if kids:
             # Family-tagged features first; then anything not adult-themed.
             film, dur = self._pick_film(

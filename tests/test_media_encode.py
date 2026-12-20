@@ -15,7 +15,10 @@ def test_encode_chain_includes_dynaudnorm(tmp_path, monkeypatch):
     _pre, post = encode_chain(str(media), transcode=True, subs=False,
                               tmpdir=None, normalize_audio=True)
     assert "-af" in post
-    assert AUDIO_NORM in post
+    af = post[post.index("-af") + 1]
+    assert AUDIO_NORM in af
+    assert any("setpts=PTS-STARTPTS" in str(x) for x in post)
+    assert "asetpts=PTS-STARTPTS" in af
 
 
 def test_encode_chain_can_disable_norm(tmp_path, monkeypatch):
@@ -27,4 +30,7 @@ def test_encode_chain_can_disable_norm(tmp_path, monkeypatch):
                         lambda _p: (None, -1))
     _pre, post = encode_chain(str(media), transcode=True, subs=False,
                               tmpdir=None, normalize_audio=False)
-    assert "-af" not in post
+    assert "-af" in post
+    af = post[post.index("-af") + 1]
+    assert AUDIO_NORM not in af
+    assert "asetpts=PTS-STARTPTS" in af

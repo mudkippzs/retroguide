@@ -37,6 +37,7 @@ from ..config import Config
 from ..db import connect
 from .. import repo
 from ..binge import playlist
+from ..schedule.dayparts import channel_category
 from . import mobile, web
 from .hls import HlsManager
 from .media import encode_chain, english_audio_map, english_subtitle
@@ -171,6 +172,8 @@ def _prog_dict(prog) -> dict | None:
         "end": prog.end_ts,
         "duration": prog.duration_sec,
         "playable": bool(getattr(prog, "playable", True)),
+        "title_id": prog.title_id,
+        "episode_id": prog.episode_id,
     }
 
 
@@ -238,6 +241,8 @@ def _make_handler(cfg: Config, state: _StreamState, hls: HlsManager,
                                       "application/manifest+json")
                 if path == "/icon.png":
                     return self._icon()
+                if path == "/static/hls.min.js":
+                    return self._static_hls()
                 if path == "/api/now":
                     return self._api_now()
                 if path == "/api/grid":
@@ -308,6 +313,15 @@ def _make_handler(cfg: Config, state: _StreamState, hls: HlsManager,
             page = mobile.render_mobile(era=ui.era, crt=ui.crt, bw=ui.bw)
             self._send(200, page.encode(), "text/html; charset=utf-8")
 
+        def _static_hls(self):
+            path = os.path.join(os.path.dirname(__file__), "static", "hls.min.js")
+            try:
+                with open(path, "rb") as fh:
+                    data = fh.read()
+            except OSError:
+                return self._send(404, b"missing", "text/plain")
+            self._send(200, data, "application/javascript; charset=utf-8")
+
         def _icon(self):
             try:
                 with open(_ICON_PATH, "rb") as fh:
@@ -336,6 +350,7 @@ def _make_handler(cfg: Config, state: _StreamState, hls: HlsManager,
                     channels.append({
                         "slug": c.slug, "name": c.name, "accent": c.accent,
                         "tagline": c.tagline, "logo": bool(c.logo),
+                        "category": channel_category(c.slug),
                         "now": _prog_dict(prog), "next": _prog_dict(nxt),
                     })
             finally:
@@ -587,12 +602,22 @@ def _make_handler(cfg: Config, state: _StreamState, hls: HlsManager,
                 return
             conn = connect()
             try:
-                if body.get("episode_id") is not None:
+                if body.get("program_id") is not None:
+                    prog = repo.get_program(conn, int(body["program_id"]))
+                    if prog is None:
+                        return self._send_json({"error": "not playable"}, 404)
+                    if prog.episode_id:
+                        info = repo.episode_play_info(conn, int(prog.episode_id))
+                    elif prog.title_id:
+                        info = repo.film_play_info(conn, int(prog.title_id))
+                    else:
+                        info = None
+                elif body.get("episode_id") is not None:
                     info = repo.episode_play_info(conn, int(body["episode_id"]))
                 elif body.get("title_id") is not None:
                     info = repo.film_play_info(conn, int(body["title_id"]))
                 else:
-                    return self._send_json({"error": "episode_id or title_id "
+                    return self._send_json({"error": "program_id, episode_id or title_id "
                                             "required"}, 400)
                 if info is None:
                     return self._send_json({"error": "not playable"}, 404)

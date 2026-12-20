@@ -186,14 +186,26 @@ class Enricher:
 
         wrote = False
         if meta:
-            self.conn.execute(
-                "UPDATE titles SET tmdb_id=?, overview=?, genres=?, cast_json=?, "
-                "rating=?, poster_path=?, runtime_hint=COALESCE(runtime_hint,?), "
-                "name=COALESCE(?, name), year=COALESCE(year,?), bucket='film' WHERE id=?",
-                (meta.tmdb_id, meta.overview, json.dumps(meta.genres),
-                 json.dumps(meta.cast), meta.rating, meta.poster_url,
-                 meta.runtime, meta.name, meta.year, row["id"]),
-            )
+            # Keep the local name/year when the canonical title already exists.
+            # A rename collision used to abort the whole movie enrich.
+            try:
+                self.conn.execute(
+                    "UPDATE titles SET tmdb_id=?, overview=?, genres=?, cast_json=?, "
+                    "rating=?, poster_path=?, runtime_hint=COALESCE(runtime_hint,?), "
+                    "name=COALESCE(?, name), year=COALESCE(year,?), bucket='film' WHERE id=?",
+                    (meta.tmdb_id, meta.overview, json.dumps(meta.genres),
+                     json.dumps(meta.cast), meta.rating, meta.poster_url,
+                     meta.runtime, meta.name, meta.year, row["id"]),
+                )
+            except sqlite3.IntegrityError:
+                self.conn.execute(
+                    "UPDATE titles SET tmdb_id=?, overview=?, genres=?, cast_json=?, "
+                    "rating=?, poster_path=?, runtime_hint=COALESCE(runtime_hint,?), "
+                    "bucket='film' WHERE id=?",
+                    (meta.tmdb_id, meta.overview, json.dumps(meta.genres),
+                     json.dumps(meta.cast), meta.rating, meta.poster_url,
+                     meta.runtime, row["id"]),
+                )
             wrote = bool(meta.overview or meta.cast)
         elif use_llm:
             # Keyless fallback: local model invents a short synopsis + cast guess

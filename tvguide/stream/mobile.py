@@ -240,6 +240,8 @@ html[data-bw="on"] .screen video{filter:grayscale(1) contrast(1.08) brightness(1
       </select>
       <button id=crt class=tg title="CRT scanlines">CRT</button>
       <button id=bw class=tg title="Black &amp; white picture">B&amp;W</button>
+      <button id=catfilter class=tg title="Channel categories: all, kids (hides adult-only), or adult (hides kid channels)">ALL</button>
+      <button id=usermode class=tg title="User mode: hide or show channels on this phone only. The shared schedule does not change.">ME</button>
     </div>
     <div class=clock id=clock>--:--</div>
   </header>
@@ -254,6 +256,10 @@ html[data-bw="on"] .screen video{filter:grayscale(1) contrast(1.08) brightness(1
           <button id=vb-cc title="English subtitles (burned in)">CC</button>
           <button id=vb-ar title="Aspect ratio: fit / fill / stretch">AR</button>
           <button id=vb-pip title="Picture in picture">PiP</button>
+          <button id=vb-last title="Last channel: flip between this channel and the previous one">LAST</button>
+          <button id=vb-air title="AirPlay: send playback to an Apple TV or speaker">AIR</button>
+          <button id=vb-start title="Watch this program from the beginning and leave the live clock">START</button>
+          <button id=vb-live title="Return to the live broadcast clock">LIVE</button>
         </div>
       </div>
       <div class=nowcard>
@@ -262,7 +268,7 @@ html[data-bw="on"] .screen video{filter:grayscale(1) contrast(1.08) brightness(1
         <div class=sub id=nsub></div>
         <div class=blurb id=nblurb></div>
         <div class=bar><i id=nprog></i></div>
-        <div class=times><span id=tstart></span><span id=tend></span></div>
+        <div class=times><span id=tstart title="Program start, local clock time"></span><span id=tend title="Program end, local clock time"></span></div>
         <div class=nextup id=nextup></div>
       </div>
       <div class=chrail id=chrail></div>
@@ -304,6 +310,7 @@ html[data-bw="on"] .screen video{filter:grayscale(1) contrast(1.08) brightness(1
 <div class=scrim id=scrim hidden><div class=sheet id=sheet></div></div>
 <div class=toast id=toast></div>
 
+<script src="/static/hls.min.js"></script>
 <script>
 const $ = s => document.querySelector(s);
 const lv = $('#lv'), pv = $('#pv');
@@ -388,7 +395,23 @@ $('#tb-guide').onclick = () => showTab('guide');
 $('#tb-binge').onclick = () => showTab('binge');
 
 /* ================= LIVE ================= */
-let CH = [], curSlug = null, skew = 0;
+let CH = [], curSlug = null, prevSlug = localStorage.retro_prev_ch || null, skew = 0;
+let catFilter = localStorage.retro_cat || 'all';
+let hiddenCh = {};
+try { hiddenCh = JSON.parse(localStorage.retro_hidden_ch || '{}') || {}; } catch (e) { hiddenCh = {}; }
+function channelVisible(c){
+  if(!c) return false;
+  if(hiddenCh[c.slug]) return false;
+  const cat = c.category || 'general';
+  if(catFilter === 'kids' && cat === 'adult') return false;
+  if(catFilter === 'adult' && cat === 'kid') return false;
+  return true;
+}
+function visibleChannels(){ return CH.filter(channelVisible); }
+function applyCatFilter(){
+  const btn = $('#catfilter');
+  if(btn) btn.textContent = catFilter === 'kids' ? 'KIDS' : (catFilter === 'adult' ? 'ADULT' : 'ALL');
+}
 let subsOn = localStorage.retro_subs === 'on';
 function applySubs(){ $('#vb-cc').classList.toggle('on', subsOn); }
 $('#vb-cc').onclick = () => {
@@ -399,6 +422,11 @@ $('#vb-cc').onclick = () => {
 applySubs();
 
 if(!document.pictureInPictureEnabled){ $('#vb-pip').style.display='none'; }
+if(typeof lv.webkitShowPlaybackTargetPicker !== 'function'){ $('#vb-air').style.display='none'; }
+$('#vb-air').onclick = () => {
+  try { lv.webkitShowPlaybackTargetPicker(); }
+  catch (e) { toast('AirPlay unavailable'); }
+};
 $('#vb-pip').onclick = async () => {
   try{
     if(document.pictureInPictureElement) await document.exitPictureInPicture();
@@ -407,17 +435,88 @@ $('#vb-pip').onclick = async () => {
 };
 
 let errDelay = 2500, errTimer = null;
+let timeshift = false, shiftBusy = false, liveLoadWall = 0;
+let hlsPlayer = null;
+function attachMedia(url){
+  if(hlsPlayer){ try { hlsPlayer.destroy(); } catch (e) {} hlsPlayer = null; }
+  if(window.Hls && Hls.isSupported() && /\.m3u8(\?|$)/.test(url)){
+    hlsPlayer = new Hls();
+    hlsPlayer.loadSource(url);
+    hlsPlayer.attachMedia(lv);
+  } else {
+    lv.src = url;
+    lv.load();
+  }
+}
+function currentProgram(){
+  const c = CH.find(x=>x.slug===curSlug);
+  return c && c.now;
+}
+function filePosition(){
+  const now = currentProgram();
+  if(timeshift) return lv.currentTime || 0;
+  if(!now) return lv.currentTime || 0;
+  if(LIVE_HLS) return lv.currentTime || 0;
+  const offsetAtLoad = Math.max(0, liveLoadWall - now.start);
+  return offsetAtLoad + (lv.currentTime || 0);
+}
+function seekWhenReady(target, pauseAfter){
+  const started = Date.now();
+  const tick = () => {
+    if(!timeshift) return;
+    const ready = lv.seekable && lv.seekable.length
+      && lv.seekable.end(lv.seekable.length-1) >= Math.max(0, target - 0.25);
+    if(target <= 0 || ready || Date.now() - started > 20000){
+      if(target > 0) { try { lv.currentTime = target; } catch (e) {} }
+      if(pauseAfter) lv.pause();
+      else lv.play().catch(()=>{});
+      return;
+    }
+    setTimeout(tick, 250);
+  };
+  tick();
+}
+async function enterTimeshift(seekTo, pauseAfter){
+  const now = currentProgram();
+  if(!now || !now.id || shiftBusy) return;
+  shiftBusy = true;
+  timeshift = true;
+  try{
+    const j = await api('/api/vod/play', {program_id: now.id, fresh:true, subs: !!subsOn});
+    const target = Math.max(0, seekTo == null ? filePosition() : seekTo);
+    attachMedia(j.url);
+    lv.addEventListener('loadedmetadata', function once(){
+      lv.removeEventListener('loadedmetadata', once);
+      seekWhenReady(target, !!pauseAfter);
+    });
+    toast(seekTo === 0 ? 'Watching from the beginning' : 'Left the live clock');
+  }catch(e){
+    timeshift = false;
+    toast('Could not leave the live clock');
+  }finally{ shiftBusy = false; }
+}
 function loadLive(slug){
   clearTimeout(errTimer); errTimer = null;
+  timeshift = false;
+  liveLoadWall = liveNow();
   const path = LIVE_HLS ? '/index.m3u8' : '/live.mp4';
-  lv.src = '/c/'+slug+path+'?t='+Date.now()+(subsOn?'&subs=1':'');
-  lv.load(); lv.play().catch(()=>{});
+  attachMedia('/c/'+slug+path+'?t='+Date.now()+(subsOn?'&subs=1':''));
+  lv.play().catch(()=>{});
 }
 lv.addEventListener('ended', ()=>{ if(curSlug) loadLive(curSlug); refreshNow(); });
+lv.addEventListener('pause', ()=>{
+  if(!timeshift && !shiftBusy && !lv.ended && lv.currentTime > 0) enterTimeshift(filePosition(), true);
+});
+lv.addEventListener('seeking', ()=>{
+  if(!timeshift && lv.currentTime > 0) enterTimeshift(filePosition());
+});
+$('#vb-live').onclick = () => { if(curSlug) loadLive(curSlug); toast('Live'); };
+$('#vb-start').onclick = () => enterTimeshift(0);
 lv.addEventListener('playing', ()=>{ errDelay=2500; });
 lv.addEventListener('error', ()=>{
   if(!curSlug) return;
   if(lv.error && lv.error.code === 1) return;   // our own abort on retune
+  if(timeshift) return;
   clearTimeout(errTimer);
   errTimer = setTimeout(()=>{ if(curSlug) loadLive(curSlug); }, errDelay);
   errDelay = Math.min(30000, errDelay*2);
@@ -425,6 +524,11 @@ lv.addEventListener('error', ()=>{
 
 function selectChannel(slug){
   if(!slug) return;
+  if(curSlug && slug!==curSlug){
+    prevSlug = curSlug;
+    localStorage.retro_prev_ch = prevSlug;
+  }
+  timeshift = false;
   curSlug = slug;
   const c = CH.find(x=>x.slug===slug);
   if(c){ toast('Tuned to '+c.name);
@@ -437,10 +541,37 @@ function selectChannel(slug){
   renderNow();
   if(tab==='guide') loadGuide(slug);
 }
+function lastChannel(){
+  if(!prevSlug || prevSlug===curSlug) return;
+  if(!CH.find(x=>x.slug===prevSlug)){ prevSlug=null; return; }
+  selectChannel(prevSlug);
+}
+$('#vb-last').onclick = lastChannel;
+applyCatFilter();
+$('#catfilter').onclick = () => {
+  catFilter = catFilter === 'all' ? 'kids' : (catFilter === 'kids' ? 'adult' : 'all');
+  localStorage.retro_cat = catFilter;
+  applyCatFilter();
+  renderChannels('#chrail'); renderChannels('#gchrail');
+  const vis = visibleChannels();
+  if(vis.length && !vis.find(c=>c.slug===curSlug)) selectChannel(vis[0].slug);
+};
+$('#usermode').onclick = () => {
+  const lines = CH.map((c,i)=> (i+1)+'. '+(hiddenCh[c.slug]?'[hidden] ':'')+c.name);
+  const choice = prompt('User mode — hide or show a channel on this phone only.\\nThe shared schedule does not change.\\n\\n'+lines.join('\\n')+'\\n\\nEnter a number to toggle.');
+  const idx = parseInt(choice, 10) - 1;
+  if(!(idx >= 0 && idx < CH.length)) return;
+  const slug = CH[idx].slug;
+  if(hiddenCh[slug]) delete hiddenCh[slug]; else hiddenCh[slug] = 1;
+  localStorage.retro_hidden_ch = JSON.stringify(hiddenCh);
+  renderChannels('#chrail'); renderChannels('#gchrail');
+  const vis = visibleChannels();
+  if(vis.length && !vis.find(c=>c.slug===curSlug)) selectChannel(vis[0].slug);
+};
 
 function renderChannels(boxId){
   const box = $(boxId); box.innerHTML='';
-  CH.forEach(c=>{
+  visibleChannels().forEach(c=>{
     const el = document.createElement('div');
     el.className='chip'; el.dataset.slug=c.slug; el.style.setProperty('--ca',c.accent);
     const badge = c.logo
@@ -466,8 +597,8 @@ function renderNow(){
   $('#nsub').textContent=now.subtitle||'';
   $('#nblurb').textContent=now.blurb||'';
   $('#badge').style.display='block';
-  $('#tstart').textContent=fmt(now.start);
-  $('#tend').textContent=fmt(now.end);
+  $('#tstart').textContent='Started '+fmt(now.start);
+  $('#tend').textContent='Ends '+fmt(now.end);
   $('#nextup').innerHTML = c.next
     ? 'Next <b>'+esc(c.next.title)+'</b>'+(c.next.subtitle?' · '+esc(c.next.subtitle):'')+' at '+fmt(c.next.start)
     : '';

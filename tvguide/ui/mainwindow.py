@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 from . import theme
 from .. import repo
 from ..config import Config
+from ..schedule.dayparts import channel_category
 from ..db import connect, get_meta, init_db, set_meta
 from .guide_view import GridView, MagazineView
 from .health import HealthDots
@@ -60,7 +61,11 @@ class MainWindow(QWidget):
         self.channels: list[repo.ChannelInfo] = []
         self._channel_buttons: dict[int, QPushButton] = {}
         self.current_channel: repo.ChannelInfo | None = None
+        self.prev_channel: repo.ChannelInfo | None = None
         self.current_program: repo.Program | None = None
+        self._timeshift = False
+        self._cat_filter = "all"
+        self._hidden_channels: set[str] = set()
         self.day_index = 0
         self.origin_ts = 0.0
         self.worker: Worker | None = None
@@ -112,6 +117,8 @@ class MainWindow(QWidget):
         self.player.prevProgram.connect(self._play_prev)
         self.player.nextProgram.connect(self._play_next)
         self.player.goLive.connect(self.go_live)
+        self.player.startOver.connect(self.start_over)
+        self.player.timeshifted.connect(self._enter_timeshift)
         self.player.fullscreenToggled.connect(self._toggle_fullscreen)
         self.player.video.endReached.connect(self._on_end_reached)
         self.player.video.loadFailed.connect(self._on_play_error)
@@ -126,6 +133,8 @@ class MainWindow(QWidget):
         self._binge_idx = -1
         self._binge_played: set[int] = set()
         self._binge_history: list[int] = []
+        self._binge_watch_key: str | None = None
+        self.player.video.positionChanged.connect(self._save_binge_watch)
 
         # Body host is re-laid-out between wide (side-by-side) and compact
         # (stacked) without destroying the child widgets.
@@ -196,6 +205,24 @@ class MainWindow(QWidget):
         self.surprise_btn.setToolTip("Surprise me \u2014 tune to a random channel (R)")
         self.surprise_btn.clicked.connect(self._surprise)
         bar.addWidget(self.surprise_btn)
+
+        self.last_btn = QPushButton("LAST")
+        self.last_btn.setToolTip(
+            "Last channel \u2014 flip between this channel and the previous one (Backspace)")
+        self.last_btn.clicked.connect(self._last_channel)
+        bar.addWidget(self.last_btn)
+
+        self.cat_btn = QPushButton("ALL")
+        self.cat_btn.setToolTip(
+            "Channel categories: all, kids (hides adult-only), or adult (hides kid channels)")
+        self.cat_btn.clicked.connect(self._cycle_category)
+        bar.addWidget(self.cat_btn)
+        self.user_btn = QPushButton("ME")
+        self.user_btn.setToolTip(
+            "User mode: hide or show the current channel for this desktop only. "
+            "The shared schedule does not change.")
+        self.user_btn.clicked.connect(self._toggle_hide_current)
+        bar.addWidget(self.user_btn)
 
         self.sleep_btn = QPushButton("\U0001f319 Sleep")
         self.sleep_btn.setToolTip("Sleep timer: cycle 30/60/90/120 min / off (S)")
@@ -376,6 +403,18 @@ class MainWindow(QWidget):
             last = get_meta(self.conn, "last_channel")
             self.current_channel = next(
                 (c for c in self.channels if c.slug == last), None) or self.channels[0]
+        prev = get_meta(self.conn, "prev_channel")
+        self.prev_channel = next(
+            (c for c in self.channels if c.slug == prev), None)
+        if (self.prev_channel and self.current_channel
+                and self.prev_channel.id == self.current_channel.id):
+            self.prev_channel = None
+        saved_cat = get_meta(self.conn, "cat_filter")
+        if saved_cat in ("all", "kids", "adult"):
+            self._cat_filter = saved_cat
+        hidden = get_meta(self.conn, "hidden_channels") or ""
+        self._hidden_channels = {s for s in hidden.split(",") if s}
+        self.cat_btn.setText(self._cat_filter.upper() if self._cat_filter != "all" else "ALL")
         self._populate_channels()
         self._populate_days()
         # Restore the last guide view (magazine vs grid).
@@ -532,6 +571,15 @@ class MainWindow(QWidget):
     # ====================================================================
     # Binge playback
     # ====================================================================
+    def _save_binge_watch(self, position: float) -> None:
+        if not self._binge_mode or not self._binge_watch_key:
+            return
+        dur = self.player.video.duration() if hasattr(self.player.video, "duration") else 0.0
+        if not dur:
+            dur = getattr(self.player, "_duration", 0.0) or 0.0
+        if dur:
+            repo.set_watch(self.conn, self._binge_watch_key, position, dur)
+
     def _binge_play_from_top(self) -> None:
         from ..binge import playlist
         queue = playlist.expand(self.conn)
@@ -555,7 +603,14 @@ class MainWindow(QWidget):
         qi = self._binge_queue[idx]
         self.current_program = None
         self.player.static_wipe()
-        self.player.video.play(qi.path, 0.0)
+        key = (repo.episode_key(qi.episode_id) if qi.episode_id
+               else repo.film_key(qi.title_id))
+        start_sec = 0.0
+        watched = repo.get_watch(self.conn, key)
+        if watched and not repo.is_watched(*watched) and watched[0] > 30:
+            start_sec = watched[0]
+        self._binge_watch_key = key
+        self.player.video.play(qi.path, start_sec)
         self.player.set_now_playing("BINGE", qi.display_title, qi.subtitle)
         nxt_idx = self._binge_peek_next()
         nxt = (self._binge_queue[nxt_idx].display_title
@@ -616,6 +671,8 @@ class MainWindow(QWidget):
         self._channel_buttons = {}
         insert_at = 0
         for num, ch in enumerate(self.channels, start=1):
+            if not self._channel_visible(ch):
+                continue
             if compact:
                 btn = QPushButton(f"{num}  {ch.name}")
                 btn.setObjectName("channelCompact")
@@ -708,16 +765,24 @@ class MainWindow(QWidget):
     # ====================================================================
     # Selection
     # ====================================================================
-    def _select_channel(self, ch: repo.ChannelInfo) -> None:
+    def _remember_channel(self, ch: repo.ChannelInfo) -> None:
+        """Keep the previous slug so LAST can flip between two channels."""
+        if self.current_channel is not None and self.current_channel.id != ch.id:
+            self.prev_channel = self.current_channel
+            set_meta(self.conn, "prev_channel", self.prev_channel.slug)
         self.current_channel = ch
-        self._check_channel_button(ch.id)
         set_meta(self.conn, "last_channel", ch.slug)
+
+    def _select_channel(self, ch: repo.ChannelInfo) -> None:
+        self._remember_channel(ch)
+        self._check_channel_button(ch.id)
         self._refresh_guide()
         # A quick burst of static on the switch, like an old set retuning.
         self.player.static_wipe()
         # Pressing a channel button always tunes you in live to whatever is
         # airing right now, mid-show -- even re-pressing the current channel
         # (just like hitting the number on an old remote).
+        self._timeshift = False
         self.go_live()
 
     def _check_channel_button(self, channel_id: int) -> None:
@@ -733,7 +798,12 @@ class MainWindow(QWidget):
         if self.current_channel is not None:
             idx = next((i for i, c in enumerate(self.channels)
                         if c.id == self.current_channel.id), 0)
-        self._select_channel(self.channels[(idx + delta) % len(self.channels)])
+        vis = [c for c in self.channels if self._channel_visible(c)]
+        if not vis:
+            return
+        idx = next((i for i, c in enumerate(vis)
+                    if self.current_channel and c.id == self.current_channel.id), 0)
+        self._select_channel(vis[(idx + delta) % len(vis)])
 
     def _tune_number(self, num: int) -> None:
         if 1 <= num <= len(self.channels):
@@ -765,12 +835,59 @@ class MainWindow(QWidget):
         self._num_buffer = ""
         self._tune_number(num)
 
+    def _channel_visible(self, ch: repo.ChannelInfo) -> bool:
+        if ch.slug in self._hidden_channels:
+            return False
+        cat = channel_category(ch.slug)
+        if self._cat_filter == "kids" and cat == "adult":
+            return False
+        if self._cat_filter == "adult" and cat == "kid":
+            return False
+        return True
+
+    def _cycle_category(self) -> None:
+        order = ("all", "kids", "adult")
+        self._cat_filter = order[(order.index(self._cat_filter) + 1) % 3]
+        set_meta(self.conn, "cat_filter", self._cat_filter)
+        self.cat_btn.setText("ALL" if self._cat_filter == "all" else self._cat_filter.upper())
+        self._populate_channels()
+        vis = [c for c in self.channels if self._channel_visible(c)]
+        if vis and (self.current_channel is None
+                    or not self._channel_visible(self.current_channel)):
+            self._select_channel(vis[0])
+
+    def _toggle_hide_current(self) -> None:
+        if not self.current_channel:
+            return
+        slug = self.current_channel.slug
+        if slug in self._hidden_channels:
+            self._hidden_channels.remove(slug)
+        else:
+            self._hidden_channels.add(slug)
+        set_meta(self.conn, "hidden_channels", ",".join(sorted(self._hidden_channels)))
+        self._populate_channels()
+        vis = [c for c in self.channels if self._channel_visible(c)]
+        if vis and not self._channel_visible(self.current_channel):
+            self._select_channel(vis[0])
+
+    def _last_channel(self) -> None:
+        """Flip to the previous channel; pressing again flips back."""
+        if self._binge_mode or not self.prev_channel:
+            return
+        prev = next((c for c in self.channels if c.id == self.prev_channel.id), None)
+        if prev is None:
+            self.prev_channel = None
+            return
+        self.player.flash_osd("LAST  " + prev.name)
+        self._select_channel(prev)
+
     def _surprise(self) -> None:
         """Tune to a random channel (other than the current one, if possible)."""
         if not self.channels:
             return
         pool = [c for c in self.channels
-                if not self.current_channel or c.id != self.current_channel.id]
+                if self._channel_visible(c)
+                and (not self.current_channel or c.id != self.current_channel.id)]
         pick = random.choice(pool or self.channels)
         self.player.flash_osd("\U0001f3b2 Surprise")
         self._select_channel(pick)
@@ -821,7 +938,7 @@ class MainWindow(QWidget):
             return
         ch = next((c for c in self.channels if c.id == prog.channel_id), None)
         if ch:
-            self.current_channel = ch
+            self._remember_channel(ch)
             self._check_channel_button(ch.id)
         # If you click the slot that's on the air right now, you join it live
         # (already in progress); past/future picks preview from the start.
@@ -829,13 +946,24 @@ class MainWindow(QWidget):
         live = prog.start_ts <= now < prog.end_ts
         self._play(prog, live=live)
 
+    def _enter_timeshift(self) -> None:
+        if not self._binge_mode:
+            self._timeshift = True
+
     def go_live(self) -> None:
         if not self.current_channel:
             return
+        self._timeshift = False
         now = datetime.now().timestamp()
         prog = repo.program_at(self.conn, self.current_channel.id, now)
         if prog:
             self._play(prog, live=True)
+
+    def start_over(self) -> None:
+        if self._binge_mode or not self.current_program:
+            return
+        self._timeshift = True
+        self._play(self.current_program, live=False)
 
     def _play(self, prog: repo.Program, live: bool) -> None:
         # Skip programs whose file is missing, partial, or failed probe.
@@ -891,6 +1019,10 @@ class MainWindow(QWidget):
             self._binge_advance(1)
             return
         if not self.current_program:
+            return
+        if self._timeshift:
+            # The delayed show finished. Catch up to whatever is airing now.
+            self.go_live()
             return
         nxt = repo.next_playable(self.conn, self.current_program.channel_id,
                                  self.current_program.end_ts)
@@ -965,6 +1097,9 @@ class MainWindow(QWidget):
             self.player.bump_volume(-5)
         elif key == Qt.Key.Key_M:
             self.player.toggle_mute()
+        elif key == Qt.Key.Key_Backspace:
+            if not self._binge_mode:
+                self._last_channel()
         elif key == Qt.Key.Key_R:
             self._surprise()
         elif key == Qt.Key.Key_S:

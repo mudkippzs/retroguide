@@ -14,6 +14,10 @@ log = logging.getLogger("tvguide.stream")
 # Scale filter shared by every transcode path (cap height at 720, keep AR, even
 # dims for H.264). The "\\," escapes the comma inside min() for the filtergraph.
 SCALE = "scale=-2:min(720\\,ih)"
+# Reset timestamps after input-seek so files with a non-zero video start
+# (some South Park re-webrips) stay locked to audio.
+VSYNC = SCALE + ",setpts=PTS-STARTPTS"
+ASYNC = "asetpts=PTS-STARTPTS"
 _VENC = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
          "-profile:v", "main", "-pix_fmt", "yuv420p",
          "-g", "48", "-keyint_min", "48", "-sc_threshold", "0"]
@@ -114,7 +118,8 @@ def _sub_symlink(path: str, tmpdir: str) -> str:
 
 
 def _af_args(normalize_audio: bool) -> list[str]:
-    return ["-af", AUDIO_NORM] if normalize_audio else []
+    chain = ASYNC + ("," + AUDIO_NORM if normalize_audio else "")
+    return ["-af", chain]
 
 
 def encode_chain(path: str, transcode: bool, subs: bool,
@@ -140,27 +145,27 @@ def encode_chain(path: str, transcode: bool, subs: bool,
         link = _sub_symlink(path, tmpdir)
         return (["-copyts"],
                 ["-map", "0:v:0", "-map", amap + "?", "-sn",
-                 "-vf", f"{SCALE},subtitles={link}:si={si}",
+                 "-vf", f"{VSYNC},subtitles={link}:si={si}",
                  *_VENC, *af, *_AENC])
     if kind == "bitmap":
         # Audio must join the filter_complex when we normalize (can't mix
         # -filter_complex video with a separate -af on some ffmpeg builds
         # when maps point at labeled pads).
         if normalize_audio:
-            fc = (f"[0:v:0]{SCALE}[vb];[vb][0:s:{si}]overlay[v];"
-                  f"[{amap}]{AUDIO_NORM}[a]")
+            fc = (f"[0:v:0]{VSYNC}[vb];[vb][0:s:{si}]overlay[v];"
+                  f"[{amap}]{ASYNC},{AUDIO_NORM}[a]")
             return (["-copyts"],
                     ["-filter_complex", fc,
                      "-map", "[v]", "-map", "[a]", "-sn", *_VENC, *_AENC])
         return (["-copyts"],
                 ["-filter_complex",
-                 f"[0:v:0]{SCALE}[vb];[vb][0:s:{si}]overlay[v]",
+                 f"[0:v:0]{VSYNC}[vb];[vb][0:s:{si}]overlay[v]",
                  "-map", "[v]", "-map", amap + "?", "-sn", *_VENC, *_AENC])
 
     # No subtitles: original behaviour (+ optional loudness norm).
     post = ["-map", "0:v:0", "-map", amap + "?", "-sn"]
     if transcode:
-        post += ["-vf", SCALE, *_VENC, *af, *_AENC]
+        post += ["-vf", VSYNC, *_VENC, *af, *_AENC]
     else:
         post += ["-c:v", "copy", *af, *_AENC]
     return ([], post)

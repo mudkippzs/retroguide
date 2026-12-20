@@ -58,7 +58,8 @@ header{display:flex;align-items:center;gap:14px;padding:12px 18px;
 .brand b{color:var(--accent)}
 .live{display:inline-flex;align-items:center;gap:6px;font-size:10px;font-weight:800;
   letter-spacing:2px;color:var(--now);border:1px solid var(--now);
-  padding:3px 8px;border-radius:999px}
+  padding:3px 8px;border-radius:999px;background:transparent;cursor:pointer;
+  font-family:var(--font)}
 .live i{width:7px;height:7px;border-radius:50%;background:var(--now);
   box-shadow:0 0 8px var(--now);animation:pulse 1.6s infinite}
 @keyframes pulse{0%,100%{opacity:1}50%{opacity:.25}}
@@ -76,6 +77,17 @@ header{display:flex;align-items:center;gap:14px;padding:12px 18px;
   cursor:pointer}
 .tg-btn.on{color:var(--on-accent);background:var(--accent);border-color:var(--accent);
   box-shadow:0 0 10px var(--bloom)}
+.panel.binge .search{width:100%;margin:0 0 8px;background:var(--panel2);color:var(--text);
+  border:1px solid var(--border);border-radius:7px;padding:6px 8px;font-family:var(--font)}
+.panel.binge .seg{display:flex;gap:6px;margin-bottom:8px}
+.b-row{padding:8px 6px;border-bottom:1px solid var(--border);cursor:pointer}
+.b-row:hover{background:var(--now-wash)}
+.bt{font-weight:700}
+.bs,.bmeta{color:var(--muted);font-size:11px}
+.qtools{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}
+.qtools button,.qbtn{background:var(--panel2);color:var(--text);border:1px solid var(--border);
+  border-radius:6px;padding:4px 7px;cursor:pointer;font-size:11px}
+.b-back{display:inline-block;margin:6px 0;color:var(--accent);cursor:pointer}
 
 /* ---- main layout ---- */
 main{flex:1;min-height:0;display:flex;gap:0;padding:16px;overflow:hidden;
@@ -244,7 +256,7 @@ body.side-closed .sidetab{display:block}
 <div class=app>
   <header>
     <div class=brand>RETRO<b>GUIDE</b></div>
-    <span class=live><i></i>LIVE</span>
+    <button class=live id=golive title="Return to the live broadcast clock"><i></i>LIVE</button>
     <div class=hdr-mid>
       <div class=hdr-ch id=hch>&mdash;</div>
       <div class=hdr-show id=hshow></div>
@@ -258,10 +270,17 @@ body.side-closed .sidetab{display:block}
       </select>
       <button id=togch class="tg-btn on" title="Channels panel">CH</button>
       <button id=togguide class="tg-btn on" title="TV Guide panel">GUIDE</button>
+      <button id=binge class=tg-btn title="Binge mode: browse the library, build a queue, and play on demand">BINGE</button>
       <button id=cc class=tg-btn title="English subtitles">CC</button>
       <button id=bw class=tg-btn title="Black &amp; white picture">B&amp;W</button>
       <button id=crt class=tg-btn title="CRT scanlines">CRT</button>
       <button id=pip class=tg-btn title="Picture in picture">PiP</button>
+      <button id=last class=tg-btn title="Last channel: flip between this channel and the previous one (L)">LAST</button>
+      <button id=audioout class=tg-btn title="Audio output: pick speakers or headphones when the browser allows it">OUT</button>
+      <button id=airplay class=tg-btn title="AirPlay: send playback to an Apple TV or speaker">AIR</button>
+      <button id=startover class=tg-btn title="Watch this program from the beginning and leave the live clock">START</button>
+      <button id=catfilter class=tg-btn title="Channel categories: all, kids (hides adult-only), or adult (hides kid channels)">ALL</button>
+      <button id=usermode class=tg-btn title="User mode: hide or show channels for this browser only. The shared schedule does not change.">ME</button>
     </div>
     <div class=clock id=clock>--:--:--</div>
   </header>
@@ -280,7 +299,7 @@ body.side-closed .sidetab{display:block}
         <div class=sub id=nsub></div>
         <div class=blurb id=nblurb></div>
         <div class=bar><i id=nprog></i></div>
-        <div class=times><span id=tstart></span><span id=tend></span></div>
+        <div class=times><span id=tstart title="Program start, local clock time"></span><span id=tend title="Program end, local clock time"></span></div>
       </div>
     </section>
     <div class=side-handle id=sidehandle title="Drag to resize"></div>
@@ -288,6 +307,16 @@ body.side-closed .sidetab{display:block}
       <div class="panel channels" id=chpanel>
         <h3>CHANNELS</h3>
         <div class=scroll id=chanlist></div>
+      </div>
+      <div class="panel binge" id=bingepanel style=display:none>
+        <h3>BINGE</h3>
+        <input class=search id=bsearch placeholder="Search your library…" title="Filter series and films by name">
+        <div class=seg>
+          <button id=seg-series class="vb on" title="Browse series">SERIES</button>
+          <button id=seg-films class=vb title="Browse films">FILMS</button>
+          <button id=seg-queue class=vb title="Show the shared binge queue">QUEUE</button>
+        </div>
+        <div class=scroll id=bingelist></div>
       </div>
       <div class="panel guide" id=guidepanel>
         <h3><span class=gv><button id=vlist class="vb on">LIST</button><button id=vgrid class=vb>GRID</button></span><span id=guidech style="color:var(--accent)"></span></h3>
@@ -299,6 +328,7 @@ body.side-closed .sidetab{display:block}
 </div>
 <button class=sidetab id=sidetab title="Show side panels">PANELS</button>
 <div class=toast id=toast></div>
+<script src="/static/hls.min.js"></script>
 <script>
 const INITIAL = __INITIAL__;
 const $ = s => document.querySelector(s);
@@ -414,6 +444,56 @@ $('#sidetab').onclick = () => {
 })();
 applySide();
 
+/* ---- audio output (feature-detect; never branch on browser name) ---- */
+const audioBtn = $('#audioout');
+const airBtn = $('#airplay');
+const canSink = typeof HTMLMediaElement !== 'undefined'
+  && typeof HTMLMediaElement.prototype.setSinkId === 'function';
+const canPickOut = !!(navigator.mediaDevices
+  && typeof navigator.mediaDevices.selectAudioOutput === 'function');
+const canAirPlay = typeof v.webkitShowPlaybackTargetPicker === 'function';
+if (audioBtn) {
+  if (!canSink && !canPickOut) audioBtn.style.display = 'none';
+  audioBtn.onclick = async () => {
+    try {
+      let deviceId = localStorage.retro_sink || '';
+      if (canPickOut) {
+        const picked = await navigator.mediaDevices.selectAudioOutput();
+        deviceId = picked.deviceId;
+      } else if (canSink) {
+        const devices = (await navigator.mediaDevices.enumerateDevices())
+          .filter(d => d.kind === 'audiooutput');
+        if (!devices.length) {
+          toast('No audio outputs listed. Open this menu again after the browser reveals device names.');
+          return;
+        }
+        const labels = devices.map((d,i) => (d.label || ('Output '+(i+1))) + ' ['+d.deviceId.slice(0,6)+']');
+        const choice = prompt('Audio output:\\n' + labels.map((l,i)=> (i+1)+'. '+l).join('\\n')
+          + '\\n\\nEnter a number. Names stay hidden until the browser grants device access.');
+        const idx = parseInt(choice, 10) - 1;
+        if (!(idx >= 0 && idx < devices.length)) return;
+        deviceId = devices[idx].deviceId;
+      }
+      if (deviceId && v.setSinkId) {
+        await v.setSinkId(deviceId);
+        localStorage.retro_sink = deviceId;
+        toast('Audio output changed');
+      }
+    } catch (e) { toast('Audio output unavailable'); }
+  };
+}
+if (airBtn) {
+  if (!canAirPlay) airBtn.style.display = 'none';
+  airBtn.onclick = () => {
+    try { v.webkitShowPlaybackTargetPicker(); }
+    catch (e) { toast('AirPlay unavailable'); }
+  };
+}
+async function applySink(){
+  const id = localStorage.retro_sink;
+  if (id && canSink) { try { await v.setSinkId(id); } catch (e) {} }
+}
+
 /* ---- picture-in-picture ---- */
 const pipBtn = $('#pip');
 if (pipBtn) {
@@ -433,11 +513,38 @@ function flashStatic(){
 }
 let CH = [];            // channels from /api/now
 let cur = null;         // current slug
+let prevSlug = localStorage.retro_prev_ch || null;
+let catFilter = localStorage.retro_cat || 'all';
+let hiddenCh = {};
+try { hiddenCh = JSON.parse(localStorage.retro_hidden_ch || '{}') || {}; } catch (e) { hiddenCh = {}; }
+function channelVisible(c){
+  if(!c) return false;
+  if(hiddenCh[c.slug]) return false;
+  const cat = c.category || 'general';
+  if(catFilter === 'kids' && cat === 'adult') return false;
+  if(catFilter === 'adult' && cat === 'kid') return false;
+  return true;
+}
+function visibleChannels(){ return CH.filter(channelVisible); }
+function applyCatFilter(){
+  const btn = $('#catfilter');
+  if(btn) btn.textContent = catFilter === 'kids' ? 'KIDS' : (catFilter === 'adult' ? 'ADULT' : 'ALL');
+}
 let skew = 0;           // server_now - client_now (seconds)
 let guideCache = null;  // {slug, programs}
 
 function liveNow(){ return Date.now()/1000 + skew; }
 function pad(n){ return String(n).padStart(2,'0'); }
+function hms(s){ s=Math.max(0, Math.round(s||0)); const h=Math.floor(s/3600), m=Math.floor((s%3600)/60);
+  return h? h+'h '+m+'m' : m+'m'; }
+async function api(path, body){
+  const opt = body===undefined ? {} :
+    {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)};
+  const r = await fetch(path, opt);
+  const j = await r.json().catch(()=>({}));
+  if(!r.ok){ const e = new Error(j.error||('HTTP '+r.status)); e.status=r.status; throw e; }
+  return j;
+}
 function fmt(ts){ const d=new Date(ts*1000); return pad(d.getHours())+':'+pad(d.getMinutes()); }
 function clamp(x){ return Math.max(0,Math.min(1,x)); }
 
@@ -446,6 +553,20 @@ function toast(msg){ const t=$('#toast'); t.textContent=msg; t.classList.add('sh
 
 let hlsProgEnd = 0;       // guards the HLS program-boundary reload
 let streamLoadWall = 0;   // wall-clock when the current stream's t=0 began
+let timeshift = false;    // true after pause / seek / start-over
+let shiftBusy = false;
+let hlsPlayer = null;
+function attachMedia(url){
+  if(hlsPlayer){ try { hlsPlayer.destroy(); } catch (e) {} hlsPlayer = null; }
+  if(window.Hls && Hls.isSupported() && /\.m3u8(\?|$)/.test(url)){
+    hlsPlayer = new Hls();
+    hlsPlayer.loadSource(url);
+    hlsPlayer.attachMedia(v);
+  } else {
+    v.src = url;
+    v.load();
+  }
+}
 let lastResync = 0;       // throttle automatic resyncs
 let errDelay = 2500;      // error-retry backoff (grows; capped)
 let errTimer = null;
@@ -453,16 +574,81 @@ const RESYNC_DRIFT = 12;  // seconds behind live before we re-seek
 const RESYNC_MIN_GAP = 45;// don't resync more than this often
 const ERR_MAX = 30000;
 
+function currentProgram(){
+  const c = CH.find(x=>x.slug===cur);
+  return c && c.now;
+}
+function filePosition(){
+  const now = currentProgram();
+  if(timeshift) return v.currentTime || 0;
+  if(!now) return v.currentTime || 0;
+  if(USE_HLS) return v.currentTime || 0;
+  const offsetAtLoad = Math.max(0, streamLoadWall - now.start);
+  return offsetAtLoad + (v.currentTime || 0);
+}
+function seekWhenReady(target, pauseAfter){
+  const started = Date.now();
+  const tick = () => {
+    if(!timeshift) return;
+    const ready = v.seekable && v.seekable.length
+      && v.seekable.end(v.seekable.length-1) >= Math.max(0, target - 0.25);
+    if(target <= 0 || ready || Date.now() - started > 20000){
+      if(target > 0) { try { v.currentTime = target; } catch (e) {} }
+      if(pauseAfter) v.pause();
+      else v.play().catch(()=>{});
+      return;
+    }
+    setTimeout(tick, 250);
+  };
+  tick();
+}
+async function enterTimeshift(seekTo, pauseAfter){
+  const now = currentProgram();
+  if(!now || !now.id || shiftBusy) return;
+  shiftBusy = true;
+  timeshift = true;
+  try{
+    const r = await fetch('/api/vod/play', {method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({program_id: now.id, fresh:true, subs: !!subsOn})});
+    if(!r.ok) throw new Error('vod');
+    const j = await r.json();
+    const target = Math.max(0, seekTo == null ? filePosition() : seekTo);
+    attachMedia(j.url);
+    applySink();
+    v.addEventListener('loadedmetadata', function once(){
+      v.removeEventListener('loadedmetadata', once);
+      seekWhenReady(target, !!pauseAfter);
+    });
+    toast(seekTo === 0 ? 'Watching from the beginning' : 'Left the live clock');
+  }catch(e){
+    timeshift = false;
+    toast('Could not leave the live clock');
+  }finally{ shiftBusy = false; }
+}
 function loadVideo(slug){
   // This load supersedes any pending error-retry; cancel it so we never fire a
   // redundant reload on top of an intentional channel change / transition.
   clearTimeout(errTimer); errTimer = null;
+  timeshift = false;
   streamLoadWall = liveNow();
   const path = USE_HLS ? '/index.m3u8' : '/live.mp4';
-  v.src = '/c/'+slug+path+'?t='+Date.now()+(subsOn?'&subs=1':'');
-  v.load(); v.play().catch(()=>{});
+  attachMedia('/c/'+slug+path+'?t='+Date.now()+(subsOn?'&subs=1':''));
+  applySink(); v.play().catch(()=>{});
 }
-v.addEventListener('ended', ()=>{ if(cur) loadVideo(cur); refreshNow(); });
+v.addEventListener('ended', ()=>{
+  if(bingePlay){ bingeEnded(); return; }
+  if(cur) loadVideo(cur);  // timeshift or live: catch up to whatever is airing now
+  refreshNow();
+});
+v.addEventListener('pause', ()=>{
+  if(!timeshift && !shiftBusy && !v.ended && v.currentTime > 0) enterTimeshift(filePosition(), true);
+});
+v.addEventListener('seeking', ()=>{
+  if(!timeshift && v.currentTime > 0) enterTimeshift(filePosition());
+});
+$('#golive').onclick = () => { if(cur) loadVideo(cur); toast('Live'); };
+$('#startover').onclick = () => enterTimeshift(0);
 v.addEventListener('playing',  ()=>{ errDelay=2500; });  // healthy: reset backoff
 v.addEventListener('canplay',  ()=>{ errDelay=2500; });
 v.addEventListener('error', ()=>{
@@ -471,6 +657,7 @@ v.addEventListener('error', ()=>{
   // report as MEDIA_ERR_ABORTED (1). That's us, not a failure -- don't back off
   // or schedule a redundant reload (that caused the 5-10s switch stalls).
   if(v.error && v.error.code === 1) return;
+  if(timeshift) return;  // a timeshift seek can error until the VOD window catches up
   clearTimeout(errTimer);
   errTimer = setTimeout(()=>{ if(cur) loadVideo(cur); }, errDelay);
   errDelay = Math.min(ERR_MAX, errDelay*2);  // back off so a stuck client can't storm the host
@@ -483,7 +670,7 @@ v.addEventListener('error', ()=>{
 function resyncCheck(){
   // HLS players manage the live edge themselves (and currentTime isn't
   // wall-relative for HLS), so this manual re-seek only applies to MP4.
-  if(USE_HLS) return;
+  if(USE_HLS || timeshift) return;
   if(!cur || v.paused || v.seeking || v.readyState<3 || !streamLoadWall) return;
   const wall = liveNow();
   if(wall - lastResync < RESYNC_MIN_GAP) return;
@@ -497,7 +684,12 @@ function resyncCheck(){
 
 function selectChannel(slug, {play=true}={}){
   if(!slug) return;
+  if(cur && slug!==cur){
+    prevSlug = cur;
+    localStorage.retro_prev_ch = prevSlug;
+  }
   if(play && slug!==cur) flashStatic();
+  timeshift = false;
   cur = slug;
   history.replaceState(null,'', '/c/'+slug);
   const c = CH.find(x=>x.slug===slug);
@@ -511,13 +703,45 @@ function selectChannel(slug, {play=true}={}){
   renderNow();
   if(view==='grid') renderGrid(false); else loadGuide(slug);
 }
+function lastChannel(){
+  if(!prevSlug || prevSlug===cur) return;
+  if(!CH.find(x=>x.slug===prevSlug)){ prevSlug=null; return; }
+  selectChannel(prevSlug);
+}
+$('#last').onclick = lastChannel;
+applyCatFilter();
+$('#catfilter').onclick = () => {
+  catFilter = catFilter === 'all' ? 'kids' : (catFilter === 'kids' ? 'adult' : 'all');
+  localStorage.retro_cat = catFilter;
+  applyCatFilter();
+  renderChannels();
+  const vis = visibleChannels();
+  if(vis.length && !vis.find(c=>c.slug===cur)) selectChannel(vis[0].slug);
+  toast(catFilter === 'kids' ? 'Kids: adult-only channels hidden'
+        : (catFilter === 'adult' ? 'Adult: kid channels hidden' : 'All channels'));
+};
+$('#usermode').onclick = () => {
+  const lines = CH.map((c,i)=> (i+1)+'. '+(hiddenCh[c.slug]?'[hidden] ':'')+c.name);
+  const choice = prompt('User mode — hide or show a channel for this browser only.\\nThe shared schedule does not change.\\n\\n'+lines.join('\\n')+'\\n\\nEnter a number to toggle.');
+  const idx = parseInt(choice, 10) - 1;
+  if(!(idx >= 0 && idx < CH.length)) return;
+  const slug = CH[idx].slug;
+  if(hiddenCh[slug]) delete hiddenCh[slug]; else hiddenCh[slug] = 1;
+  localStorage.retro_hidden_ch = JSON.stringify(hiddenCh);
+  renderChannels();
+  const vis = visibleChannels();
+  if(vis.length && !vis.find(c=>c.slug===cur)) selectChannel(vis[0].slug);
+};
 
 /* ---- channel rail ---- */
 function renderChannels(){
   const box = $('#chanlist');
-  if(!box.children.length || box.dataset.count!=CH.length){
-    box.innerHTML=''; box.dataset.count=CH.length;
-    CH.forEach((c,i)=>{
+  const vis = visibleChannels();
+  const stamp = CH.length + ':' + catFilter + ':' + JSON.stringify(hiddenCh);
+  if(!box.children.length || box.dataset.count!=stamp){
+    box.innerHTML=''; box.dataset.count=stamp;
+    vis.forEach((c)=>{
+      const i = CH.findIndex(x=>x.slug===c.slug);
       const el=document.createElement('div');
       el.className='chip'; el.dataset.slug=c.slug; el.style.setProperty('--ca',c.accent);
       const badge = c.logo
@@ -556,8 +780,8 @@ function renderNow(){
   $('#nblurb').textContent = now.blurb||'';
   $('#hshow').textContent = now.title + (now.subtitle?' — '+now.subtitle:'');
   $('#badge').style.display='block';
-  $('#tstart').textContent = fmt(now.start);
-  $('#tend').textContent = fmt(now.end);
+  $('#tstart').textContent = 'Started ' + fmt(now.start);
+  $('#tend').textContent = 'Ends ' + fmt(now.end);
 }
 
 /* ---- guide for current channel ---- */
@@ -660,7 +884,7 @@ function animate(){
     $('#nprog').style.width=(p*100).toFixed(2)+'%';
     // HLS boundary safety net: ffmpeg's ENDLIST normally fires 'ended', but if
     // that's missed, roll to the next program once wall-clock passes this one.
-    if(USE_HLS && now > c.now.end + 0.3 && hlsProgEnd !== c.now.end){
+    if(USE_HLS && !timeshift && now > c.now.end + 0.3 && hlsProgEnd !== c.now.end){
       hlsProgEnd = c.now.end; loadVideo(cur); refreshNow();
     }
   }
@@ -713,10 +937,14 @@ function pushDigit(d){
 }
 document.addEventListener('keydown',e=>{
   if(e.target.tagName==='INPUT' || e.target.tagName==='SELECT') return;
-  const i=CH.findIndex(x=>x.slug===cur);
-  if(e.key==='ArrowDown'){ e.preventDefault(); selectChannel(CH[(i+1)%CH.length].slug); }
-  else if(e.key==='ArrowUp'){ e.preventDefault(); selectChannel(CH[(i-1+CH.length)%CH.length].slug); }
+  const vis=visibleChannels();
+  const i=vis.findIndex(x=>x.slug===cur);
+  if(e.key==='ArrowDown'){ e.preventDefault(); if(vis.length) selectChannel(vis[(i+1)%vis.length].slug); }
+  else if(e.key==='ArrowUp'){ e.preventDefault(); if(vis.length) selectChannel(vis[(i-1+vis.length)%vis.length].slug); }
   else if(e.key==='Enter'){ commitNum(); }
+  else if(e.key==='l' || e.key==='L' || e.key==='Backspace'){
+    e.preventDefault(); lastChannel();
+  }
   else if(e.key==='[' || e.key===']'){
     e.preventDefault();
     if(e.key===']'){ chOpen = !chOpen; }
@@ -725,6 +953,182 @@ document.addEventListener('keydown',e=>{
   }
   else if(/^[0-9]$/.test(e.key)){ pushDigit(e.key); }
 });
+
+/* ================= BINGE ================= */
+let bingeOn = false, bingePlay = null, CAT = null, bingeSeg = 'series', drill = null;
+let qRandom = localStorage.retro_qrandom === 'on';
+let qRepeat = localStorage.retro_qrepeat === 'on';
+let playedIdx = [];
+function setBinge(on){
+  bingeOn = !!on;
+  $('#binge').classList.toggle('on', bingeOn);
+  $('#bingepanel').style.display = bingeOn ? '' : 'none';
+  $('#chpanel').style.display = bingeOn ? 'none' : '';
+  $('#guidepanel').style.display = bingeOn ? 'none' : '';
+  if(bingeOn){ v.pause(); loadBinge(); }
+  else if(cur){ bingePlay = null; loadVideo(cur); }
+}
+$('#binge').onclick = () => setBinge(!bingeOn);
+$('#seg-series').onclick = ()=>{ bingeSeg='series'; drill=null; renderBinge(); };
+$('#seg-films').onclick = ()=>{ bingeSeg='films'; drill=null; renderBinge(); };
+$('#seg-queue').onclick = ()=>{ bingeSeg='queue'; drill=null; renderBinge(); };
+$('#bsearch').oninput = () => renderBinge();
+async function loadBinge(){
+  if(!CAT){ try{ CAT = await api('/api/catalog'); }catch(e){ return; } }
+  renderBinge();
+}
+function renderBinge(){
+  ['series','films','queue'].forEach(n=>$('#seg-'+n).classList.toggle('on', n===bingeSeg));
+  const box = $('#bingelist');
+  const q = ($('#bsearch').value||'').toLowerCase();
+  if(!CAT){ box.innerHTML='<div class=empty>Loading your library…</div>'; return; }
+  if(bingeSeg==='queue'){ renderQueue(box); return; }
+  if(drill){ renderDrill(box); return; }
+  const items = bingeSeg==='series' ? CAT.series : CAT.movies;
+  const list = items.filter(x=>!q || x.name.toLowerCase().includes(q));
+  box.innerHTML = list.length ? '' : '<div class=empty>Nothing here.</div>';
+  list.forEach(it=>{
+    const el = document.createElement('div');
+    el.className='b-row';
+    if(bingeSeg==='series'){
+      el.innerHTML = `<div class=bt>${esc(it.name)}</div><div class=bs>${esc([it.year,it.bucket].filter(Boolean).join(' · '))} · ${it.n_playable}/${it.n_episodes} eps</div>`;
+      el.onclick = ()=>{ drill=it; renderBinge(); };
+    }else{
+      const resume = it.position ? ' · RESUME '+hms(it.position) : '';
+      el.innerHTML = `<div class=bt>${esc(it.name)}</div><div class=bs>${esc([it.year,hms(it.duration)].filter(Boolean).join(' · '))}${resume}</div>`;
+      el.onclick = (ev)=>{
+        if(ev.shiftKey){ queueAdd({kind:'film', title_id:it.id}); return; }
+        if(it.playable) filmPick(it); else toast('File not available');
+      };
+      el.title = 'Click to play. Shift-click to add to the queue.';
+    }
+    box.appendChild(el);
+  });
+}
+async function renderDrill(box){
+  box.innerHTML = '<span class=b-back id=bback>‹ Library</span><div class=empty>Loading…</div>';
+  $('#bback').onclick = ()=>{ drill=null; renderBinge(); };
+  let d;
+  try{ d = await api('/api/catalog/series/'+drill.id); }
+  catch(e){ box.innerHTML='<div class=empty>Could not load series.</div>'; return; }
+  let html = '<span class=b-back id=bback2>‹ Library</span><div class=bt>'+esc(d.name)+'</div>';
+  d.seasons.forEach(s=>{
+    html += '<div class=bs>SEASON '+(s.season===0?'SPECIALS':s.season)+'</div>';
+    s.episodes.forEach(ep=>{
+      const resume = ep.position ? ' · RESUME '+hms(ep.position) : '';
+      html += `<div class="b-row ep" data-eid="${ep.id}"><div class=bt>E${pad(ep.episode)} — ${esc(ep.name||('Episode '+ep.episode))}</div><div class=bs>${ep.playable?hms(ep.duration):'unavailable'}${resume}</div></div>`;
+    });
+  });
+  box.innerHTML = html;
+  $('#bback2').onclick = ()=>{ drill=null; renderBinge(); };
+  box.querySelectorAll('.b-row.ep').forEach(el=>{
+      el.onclick = (ev)=>{
+      const ep = d.seasons.flatMap(s=>s.episodes).find(e=>e.id===+el.dataset.eid);
+      if(ev.shiftKey){ queueAdd({kind:'episode', title_id:d.id, episode_id:ep.id}); return; }
+      if(!ep.playable){ toast('File not available'); return; }
+      episodePick(d, ep);
+    };
+    el.title = 'Click to play. Shift-click to add to the queue.';
+  });
+}
+function episodePick(series, ep){
+  const resume = ep.position ? confirm('Resume from '+hms(ep.position)+'? Cancel plays from the start.') : false;
+  playBinge({episode_id: ep.id, fresh: !resume});
+}
+function filmPick(f){
+  const resume = f.position ? confirm('Resume from '+hms(f.position)+'? Cancel plays from the start.') : false;
+  playBinge({title_id: f.id, fresh: !resume});
+}
+async function queueAdd(body){
+  try{ await api('/api/queue/add', body); toast('Added to queue'); if(bingeSeg==='queue') renderBinge(); }
+  catch(e){ toast('Could not add'); }
+}
+async function playBinge(body, queueMode){
+  try{
+    const j = await api('/api/vod/play', body);
+    bingePlay = j; bingePlay.queueMode = !!queueMode;
+    timeshift = true;
+    attachMedia(j.url);
+    const resume = (!body.fresh && j.position && j.position>30) ? j.position : 0;
+    v.addEventListener('loadedmetadata', function once(){
+      v.removeEventListener('loadedmetadata', once);
+      if(resume) v.currentTime = resume;
+      v.play().catch(()=>{});
+    });
+    toast(j.title);
+  }catch(e){ toast(e.status===503 ? 'Server busy' : 'Could not play that'); }
+}
+async function bingeEnded(){
+  if(bingePlay && bingePlay.key){
+    api('/api/watch', {key: bingePlay.key.split('+')[0], position: v.duration||0, duration: v.duration||0}).catch(()=>{});
+  }
+  if(bingePlay && bingePlay.queueMode){
+    const j = await api('/api/queue/next', {played: playedIdx, random: qRandom, repeat: qRepeat});
+    if(j.index===null || !j.item){ toast('Queue finished'); bingePlay=null; return; }
+    playedIdx.push(j.index);
+    const key = j.item.key;
+    const body = key.startsWith('ep:') ? {episode_id: +key.split(':')[1], fresh:true} : {title_id: +key.split(':')[1], fresh:true};
+    playBinge(body, true);
+    return;
+  }
+  bingePlay = null;
+}
+async function renderQueue(box){
+  let q;
+  try{ q = await api('/api/queue'); }catch(e){ box.innerHTML='<div class=empty>Queue unavailable.</div>'; return; }
+  let html = `<div class=qtools>
+    <button id=qplay title="Play the queue from the top">PLAY</button>
+    <button id=qshuffle title="Shuffle the queue">SHUFFLE</button>
+    <button id=qrandom title="Pick the next queue item at random">RANDOM</button>
+    <button id=qrepeat title="Repeat the queue when it ends">REPEAT</button>
+    <button id=qtheme title="Add a few theme-random films">THEME</button>
+    <button id=qsave title="Save the current queue under a name">SAVE</button>
+    <button id=qload title="Load a saved queue">LOAD</button>
+    <button id=qclear title="Clear the queue">CLEAR</button></div>`;
+  if(!q.items.length) html += '<div class=empty>Queue is empty.</div>';
+  else q.items.forEach(it=>{
+    html += `<div class="b-row q" data-iid="${it.id}"><button class=qbtn data-mv="-1" title="Move up">▲</button>
+      <button class=qbtn data-mv="1" title="Move down">▼</button>
+      <span class=bt>${esc(it.label)}</span>
+      <button class=qbtn data-rm="1" title="Remove">✕</button></div>`;
+  });
+  box.innerHTML = html;
+  $('#qplay').onclick = async ()=>{
+    playedIdx = [];
+    const j = await api('/api/queue/next', {played: [], random: qRandom, repeat: qRepeat});
+    if(j.index===null || !j.item){ toast('Queue is empty'); return; }
+    playedIdx.push(j.index);
+    const key = j.item.key;
+    const body = key.startsWith('ep:') ? {episode_id:+key.split(':')[1]} : {title_id:+key.split(':')[1]};
+    playBinge(body, true);
+  };
+  $('#qshuffle').onclick = async ()=>{ await api('/api/queue/shuffle',{}); renderBinge(); };
+  $('#qrandom').onclick = ()=>{ qRandom=!qRandom; localStorage.retro_qrandom=qRandom?'on':'off'; renderBinge(); };
+  $('#qrepeat').onclick = ()=>{ qRepeat=!qRepeat; localStorage.retro_qrepeat=qRepeat?'on':'off'; renderBinge(); };
+  $('#qclear').onclick = async ()=>{ await api('/api/queue/clear',{}); renderBinge(); };
+  $('#qsave').onclick = ()=>{ const name=prompt('Save queue as:'); if(name) api('/api/queue/save',{name}).then(()=>toast('Saved')).catch(()=>toast('Name refused')); };
+  $('#qload').onclick = async ()=>{
+    const j = await api('/api/queue/saved');
+    if(!j.saved.length){ toast('No saved queues'); return; }
+    const name = prompt('Load which queue?\\n'+j.saved.map(s=>s.name).join('\\n'));
+    if(name) api('/api/queue/load',{name}).then(()=>{ renderBinge(); toast('Loaded'); }).catch(()=>toast('Load failed'));
+  };
+  $('#qtheme').onclick = ()=>{
+    const tag = prompt('Theme tag or genre, blank for any films:','');
+    if(tag===null) return;
+    api('/api/queue/theme-random',{tag: tag||null, kind:'film', n:5})
+      .then(j=>{ toast((j.added||0)+' added'); renderBinge(); }).catch(()=>toast('Theme failed'));
+  };
+  box.querySelectorAll('.b-row.q').forEach(el=>{
+    const iid = +el.dataset.iid;
+    el.querySelectorAll('[data-mv]').forEach(b=>b.onclick = async e=>{
+      e.stopPropagation(); await api('/api/queue/move',{item_id:iid, delta:+b.dataset.mv}); renderBinge();
+    });
+    el.querySelector('[data-rm]').onclick = async e=>{
+      e.stopPropagation(); await api('/api/queue/remove',{item_id:iid}); renderBinge();
+    };
+  });
+}
 
 (async function init(){
   await refreshNow();

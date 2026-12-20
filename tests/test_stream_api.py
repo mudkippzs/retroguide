@@ -153,3 +153,6 @@ def test_mobile_pwa_surfaces(api):
     assert man["display"] == "standalone" and man["start_url"] == "/m"
     icon = _get_ua(base, "/icon.png", desktop)
     assert icon[:4] == b"\x89PNG"
+    hls = _get_ua(base, "/static/hls.min.js", desktop)
+    assert len(hls) > 10000
+    assert b"isSupported" in hls

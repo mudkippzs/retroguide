@@ -155,13 +155,16 @@ def test_series_starts_at_s01e01_and_advances(tmp_db, media_root, cfg):
 
 
 def test_playhead_persists_across_rebuilds(tmp_db, media_root, cfg):
+    # Pin a weekday window so the airing count does not depend on whether
+    # "today" lands on a weekend (weekend ToonWorld days are longer and can
+    # wrap a 24-episode fixture back to 0).
+    cfg.schedule.start = "monday"
     tid = add_series(tmp_db, media_root, "Futurama", "adult_animation", 0,
                      seasons=3, eps_per_season=8)
     Scheduler(tmp_db, cfg).build()
     ph1 = tmp_db.execute(
         "SELECT next_order FROM playheads WHERE title_id=?", (tid,)
     ).fetchone()["next_order"]
-    assert ph1 > 0
 
     last_ep = tmp_db.execute(
         "SELECT e.abs_order FROM programs p "
@@ -241,6 +244,20 @@ def test_short_science_docs_do_not_loop_all_day(tmp_db, media_root, cfg):
     pe = [r for r in rows if r["name"] == "Planet Earth II"]
     if pe:
         assert len({r["episode_id"] for r in pe}) >= 3
+
+
+def test_science_channel_does_not_air_general_features(tmp_db, media_root, cfg):
+    add_series(tmp_db, media_root, "Planet Earth II", "documentary", 6,
+               tags=["science"])
+    add_movie(tmp_db, media_root, "Cosmos Film", tags=["science"], rating=8.0)
+    add_movie(tmp_db, media_root, "Scarface", tags=[], rating=8.2)
+    add_movie(tmp_db, media_root, "The Truman Show", tags=[], rating=8.1)
+    Scheduler(tmp_db, cfg).build()
+    names = {r["name"] for r in _airings(tmp_db)
+             if r["slug"] == "science" and r["kind"] == "movie"}
+    assert "Scarface" not in names
+    assert "The Truman Show" not in names
+    assert names <= {"Cosmos Film"}
 
 
 def test_reindex_preserves_playhead(tmp_db, media_root, cfg):

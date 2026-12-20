@@ -37,6 +37,8 @@ class Channel:
     # still that many hours behind -- a second start time an hour on.
     mirror_of: str | None = None
     shift_hours: float = 0.0
+    # kid = made-for-kid channels; adult = adult-only; general = everyone.
+    category: str = "general"
 
     @property
     def is_mirror(self) -> bool:
@@ -256,8 +258,8 @@ _STANDUP_WEEKEND = _STANDUP_WEEKDAY
 # ---- Higher Learning: science & space factual ------------------------------
 # Science-tagged series still claim this channel as their exclusive home.
 # Series dayparts accept any documentary home'd here (so short nature/space
-# strands aren't the only thing looping); film slots prefer the science tag
-# and fall back to general features when that pool is tiny.
+# strands aren't the only thing looping); film slots stay science-tagged
+# and repeat rather than leaking general features onto the channel.
 _SCIENCE_WEEKDAY = (
     Segment(6,  "Morning Briefing", "series", ("documentary",)),
     Segment(9,  "The Universe",     "series", ("documentary",)),
@@ -277,7 +279,7 @@ _NONE: tuple[Segment, ...] = ()
 CHANNELS: tuple[Channel, ...] = (
     # ── flagship channels ─────────────────────────────────────────────────
     Channel("toonworld", "ToonWorld", "All cartoons, all day.", "#36e0c8",
-            _TOON_WEEKDAY, _TOON_WEEKEND, offset=0),
+            _TOON_WEEKDAY, _TOON_WEEKEND, offset=0, category="kid"),
     Channel("prime", "Prime", "Primetime never sleeps.", "#ff5e8a",
             _PRIME_WEEKDAY, _PRIME_WEEKEND, offset=1),
     Channel("maxx", "Maxx", "Action to the maxx.", "#ff7a45",
@@ -287,20 +289,20 @@ CHANNELS: tuple[Channel, ...] = (
     Channel("cinema", "The Movie Channel", "Always a feature.", "#8ab4ff",
             _CINEMA_WEEKDAY, _CINEMA_WEEKEND, offset=4),
     Channel("niteowl", "Nite Owl", "After dark, anything goes.", "#9b6bff",
-            _NITE_WEEKDAY, _NITE_WEEKEND, offset=5),
+            _NITE_WEEKDAY, _NITE_WEEKEND, offset=5, category="adult"),
     # ── extra film + comedy/animation channels ────────────────────────────
     Channel("greats", "GanjFlix Gold", "The classics, rolled out.", "#d4af37",
             _GREATS_WEEKDAY, _GREATS_WEEKEND, offset=6),
     Channel("premiere", "GanjFlix Premiere", "The big one, on the hour.", "#5ad1ff",
             _PREMIERE_WEEKDAY, _PREMIERE_WEEKEND, offset=7),
     Channel("swim", "GanjaSwim", "Cartoons for grown-ups.", "#c471ff",
-            _SWIM_WEEKDAY, _SWIM_WEEKEND, offset=8),
+            _SWIM_WEEKDAY, _SWIM_WEEKEND, offset=8, category="adult"),
     Channel("nihon", "Tokyo Toke", "Anime 'til your eyes go red.", "#ff2e9a",
             _NIHON_WEEKDAY, _NIHON_WEEKEND, offset=9),
     Channel("banter", "Ganj's Stash", "The good stuff, on repeat.", "#d98a3a",
             _BANTER_WEEKDAY, _BANTER_WEEKEND, offset=10),
     Channel("standup", "Ganja Live", "Stand-up, no sitting down.", "#ff8c42",
-            _STANDUP_WEEKDAY, _STANDUP_WEEKEND, offset=11),
+            _STANDUP_WEEKDAY, _STANDUP_WEEKEND, offset=11, category="adult"),
     Channel("science", "Higher Learning", "Science, space & higher learning.", "#6c5ce7",
             _SCIENCE_WEEKDAY, _SCIENCE_WEEKEND, offset=12),
     # ── +1 timeshift channels: replay a key channel one hour later ─────────
@@ -313,6 +315,17 @@ CHANNELS: tuple[Channel, ...] = (
     Channel("chuckle1", "Chuckle +1", "The laughs, an hour behind.", "#ffd166",
             _NONE, _NONE, mirror_of="chuckle", shift_hours=1),
 )
+
+
+def channel_category(slug: str) -> str:
+    """kid / adult / general for a channel slug, following +1 mirrors."""
+    by_slug = {c.slug: c for c in CHANNELS}
+    ch = by_slug.get(slug)
+    if ch is None:
+        return "general"
+    if ch.mirror_of:
+        return channel_category(ch.mirror_of)
+    return ch.category or "general"
 
 
 def segment_for(channel: Channel, hour: int, is_weekend: bool) -> Segment:
