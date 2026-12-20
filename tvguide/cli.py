@@ -151,7 +151,12 @@ def cmd_accounts(args, cfg, conn):
     """Local filesystem access is the sole profile administration authority."""
     from . import accounts
     action = args.account_action
-    if action == "list":
+    if action == "sync":
+        from .account_file import sync
+        result = sync(conn, args.file)
+        print(json.dumps({"revision": result["document"]["revision"],
+                          "accounts": len(result["document"]["accounts"])}))
+    elif action == "list":
         print(json.dumps(accounts.list_history_accounts(conn), ensure_ascii=False, indent=2))
     elif action == "add":
         account_id = accounts.create_account(conn, args.name, args.role, args.avatar)
@@ -189,6 +194,9 @@ def _account_parsers(sub):
     from .accounts import DEFAULT_AVATAR
     ac = sub.add_parser("accounts", help="local-only profile administration")
     actions = ac.add_subparsers(dest="account_action", required=True)
+    from .config import ACCOUNTS_PATH
+    sync = actions.add_parser("sync", help="apply the authoritative local account JSON")
+    sync.add_argument("--file", default=str(ACCOUNTS_PATH))
     actions.add_parser("list", help="list profiles, including disabled and archived")
     add = actions.add_parser("add", help="create a profile awaiting first-login PIN setup")
     add.add_argument("name")

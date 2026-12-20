@@ -2,7 +2,9 @@
 
 RetroGuide has one shared television schedule and separate viewer profiles.
 The local operator provisions accounts; viewers sign in with their own PIN.
-There is no web signup or account administration, including for adult viewers.
+There is no viewer-web signup or account administration, including for adult viewers.
+The [local account file and separate operator app](account-file.md) provide
+readable JSON administration through an independently ACL-protected service.
 This runbook accompanies the [multi-seat implementation plan](../plans/multi-seat-5693.plan.md).
 
 ## Authority and access
@@ -57,6 +59,11 @@ Source: `tvguide/config.py` (`DATA_DIR`, `DB_PATH`), `tvguide/cli.py`
 
 ## Create and maintain profiles
 
+The recommended readable JSON workflow and separate operator CRUD app are in
+the [account-file runbook](account-file.md). These legacy CLI mutators apply
+only before a database adopts JSON authority; afterward edit the JSON or use
+the operator app and sync. Listing/history and local PIN reset remain available.
+
 The following are command examples, not accounts provisioned by this change.
 Use actual intended display names and note the returned numeric `id`.
 
@@ -86,8 +93,8 @@ all sessions and removes the profile from the login picker. Re-enabling permits
 a fresh login; old cookies do not become valid again. A disabled account keeps
 its PIN unless explicitly reset or archived.
 
-There is no CLI PIN argument. Do not put PINs in shell history or provision
-them automatically. Arrange first enrollment with the intended viewer:
+There is no CLI PIN argument. Readable PINs may be configured in the local
+JSON file; a `null` PIN instead requires enrollment with the intended viewer:
 an enabled profile awaiting setup can be claimed by whoever reaches its
 first-login form; there is no separate activation invitation.
 

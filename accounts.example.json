@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "revision": 0,
+  "kids_channels": [],
+  "accounts": [
+    {
+      "id": 1,
+      "username": "Adult viewer",
+      "pin": null,
+      "role": "adult",
+      "enabled": true,
+      "avatar": "📺",
+      "channels": {
+        "allowed": "all"
+      },
+      "customization": {
+        "era": "90s",
+        "crt": true,
+        "bw": false,
+        "default_view": "magazine"
+      }
+    },
+    {
+      "id": 2,
+      "username": "Kid viewer",
+      "pin": null,
+      "role": "kid",
+      "enabled": true,
+      "avatar": "🚀",
+      "channels": {
+        "allowed": "designated"
+      },
+      "customization": {}
+    }
+  ]
+}

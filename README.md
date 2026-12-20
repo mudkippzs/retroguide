@@ -158,8 +158,11 @@ a flaky client can't overrun the host.
 
 ## Accounts and kids access
 
-Only the local operator can create or administer profiles through the host CLI.
-There is no web signup or account administration, even for adult viewers.
+Only the local operator can create or administer profiles through a readable
+local JSON file, its sync CLI, or the separate operator-only account webapp.
+There is no signup or administration in the viewer app, even for adult viewers.
+See the [local account file and operator-app runbook](docs/account-file.md) for
+the schema, PIN synchronization, separate Tailscale ACL and launch command.
 Profile selection, first-use PIN setup, own-PIN changes and switching are viewer
 functions, not administrative access.
 

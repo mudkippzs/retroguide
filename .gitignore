@@ -5,6 +5,8 @@ env/
 
 # Your personal config (paths, keys) -- ship only config.example.toml
 config.toml
+/accounts.json
+/accounts.json.lock
 
 # Python
 __pycache__/

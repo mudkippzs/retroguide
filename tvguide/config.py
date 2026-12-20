@@ -5,11 +5,12 @@ import tomllib
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from platformdirs import user_data_dir
+from platformdirs import user_config_dir, user_data_dir
 
 APP_NAME = "RetroGuide"
 DATA_DIR = Path(user_data_dir(APP_NAME, appauthor=False))
 DB_PATH = DATA_DIR / "retroguide.db"
+ACCOUNTS_PATH = Path(user_config_dir(APP_NAME, appauthor=False)) / "accounts.json"
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG = PROJECT_ROOT / "config.toml"

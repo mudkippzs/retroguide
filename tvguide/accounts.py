@@ -15,6 +15,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import hashlib
 import hmac
+import json
 import math
 import re
 import secrets
@@ -30,7 +31,10 @@ AUTH_CLIENT_LIMIT = 20
 PIN_ITERATIONS = 600_000
 MAX_PROGRESS_SECONDS = 7 * 24 * 60 * 60
 DEFAULT_AVATAR = "📺"
-_PUBLIC = "id, name, avatar, role, enabled, created_at, archived_at, pin_hash IS NOT NULL AS pin_set"
+_PUBLIC = (
+    "id, name, avatar, role, enabled, created_at, archived_at, pin_hash IS NOT NULL AS pin_set,"
+    "(SELECT value FROM account_customization WHERE account_id=accounts.id) AS customization"
+)
 
 
 class AccountError(ValueError):
@@ -109,6 +113,7 @@ def _public(row):
     result = dict(row)
     result["enabled"] = bool(result["enabled"])
     result["pin_set"] = bool(result["pin_set"])
+    result["customization"] = json.loads(result["customization"] or "{}")
     return result
 
 
@@ -144,6 +149,8 @@ def create_account(conn, name, role="adult", avatar=DEFAULT_AVATAR):
     if role not in ("adult", "kid"):
         raise AccountError("Role must be adult or kid")
     with _write(conn):
+        from .account_file import require_legacy_admin
+        require_legacy_admin(conn)
         return conn.execute(
             "INSERT INTO accounts(name,avatar,role,created_at) VALUES(?,?,?,?)",
             (name, avatar, role, time.time()),
@@ -162,6 +169,8 @@ def update_account(conn, account_id, *, name=None, role=None, avatar=None):
             raise AccountError("Role must be adult or kid")
         values["role"] = role
     with _write(conn):
+        from .account_file import require_legacy_admin
+        require_legacy_admin(conn)
         row = _manageable(conn, account_id)
         if values:
             conn.execute(
@@ -189,6 +198,8 @@ def set_enabled(conn, account_id, enabled):
     if not isinstance(enabled, bool):
         raise AccountError("Enabled must be a boolean")
     with _write(conn):
+        from .account_file import require_legacy_admin
+        require_legacy_admin(conn)
         _manageable(conn, account_id)
         conn.execute("UPDATE accounts SET enabled=? WHERE id=?", (int(enabled), account_id))
         if not enabled:
@@ -198,6 +209,8 @@ def set_enabled(conn, account_id, enabled):
 def archive_account(conn, account_id):
     """Idempotent soft deletion; textual history and progress stay attributed."""
     with _write(conn):
+        from .account_file import require_legacy_admin
+        require_legacy_admin(conn)
         row = get_account(conn, account_id)
         if row is None:
             raise AccountError("Account not found", 404)
@@ -210,11 +223,15 @@ def archive_account(conn, account_id):
 
 def reset_pin(conn, account_id):
     """Local recovery only. The next login must explicitly enroll a new PIN."""
+    from .account_file import flush_pending, stage_pin
     with _write(conn):
         _manageable(conn, account_id)
+        stage_pin(conn, account_id, None)
         conn.execute("UPDATE accounts SET pin_hash=NULL WHERE id=?", (account_id,))
         _revoke(conn, account_id)
         conn.execute("DELETE FROM account_auth_attempts WHERE scope=?", (f"account:{account_id}",))
+    if not conn.in_transaction:
+        flush_pending(conn)
 
 
 def _scopes(account_id, client_key):
@@ -261,6 +278,7 @@ def authenticate(conn, account_id, pin, setup=False, client_key=""):
     malformed/first-enrollment attempts. Errors are raised *after* committing the
     failure counter. Call with no outer transaction for durable auth throttling.
     """
+    from .account_file import flush_pending, stage_pin
     _id(account_id)
     if not isinstance(setup, bool):
         raise AccountError("Setup must be a boolean")
@@ -278,6 +296,7 @@ def authenticate(conn, account_id, pin, setup=False, client_key=""):
                 if row["pin_hash"] is None:
                     if not setup:
                         raise AccountError("PIN setup required", 409)
+                    stage_pin(conn, account_id, pin)
                     conn.execute(
                         "UPDATE accounts SET pin_hash=? WHERE id=? AND pin_hash IS NULL",
                         (_hash_pin(pin), account_id),
@@ -302,6 +321,8 @@ def authenticate(conn, account_id, pin, setup=False, client_key=""):
                 )
     if error:
         raise error
+    if not conn.in_transaction:
+        flush_pending(conn)
     return token
 
 
@@ -333,6 +354,7 @@ def logout(conn, token):
 
 def change_pin(conn, account_id, old_pin, new_pin):
     """Verify the current PIN with the account throttle; revoke all sessions."""
+    from .account_file import flush_pending, stage_pin
     _id(account_id)
     scopes = [(f"account:{account_id}", AUTH_ACCOUNT_LIMIT)]
     error = None
@@ -350,6 +372,7 @@ def change_pin(conn, account_id, old_pin, new_pin):
                 _failed(conn, scopes, now)
                 error = exc
             else:
+                stage_pin(conn, account_id, new_pin)
                 conn.execute(
                     "UPDATE accounts SET pin_hash=? WHERE id=?", (_hash_pin(new_pin), account_id)
                 )
@@ -357,6 +380,8 @@ def change_pin(conn, account_id, old_pin, new_pin):
                 conn.execute("DELETE FROM account_auth_attempts WHERE scope=?", (scopes[0][0],))
     if error:
         raise error
+    if not conn.in_transaction:
+        flush_pending(conn)
 
 
 def _slug(slug):
@@ -388,6 +413,8 @@ def set_kids_channel(conn, slug, enabled):
     if not isinstance(enabled, bool):
         raise AccountError("Enabled must be a boolean")
     with _write(conn):
+        from .account_file import require_legacy_admin
+        require_legacy_admin(conn)
         if enabled:
             conn.execute("INSERT OR IGNORE INTO kids_channels(channel_slug) VALUES(?)", (slug,))
         else:

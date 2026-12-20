@@ -195,6 +195,21 @@ CREATE TABLE IF NOT EXISTS kids_channels (
     channel_slug  TEXT PRIMARY KEY
 );
 
+-- A durable local-file publish queue bridges committed viewer PIN changes and
+-- atomic JSON replacement. This data is operator-only, never a viewer API row.
+CREATE TABLE IF NOT EXISTS account_config_state (
+    id            INTEGER PRIMARY KEY CHECK(id=1),
+    path          TEXT NOT NULL,
+    revision      INTEGER NOT NULL,
+    pending_json  TEXT,
+    base_digest   TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS account_customization (
+    account_id    INTEGER PRIMARY KEY REFERENCES accounts(id),
+    value         TEXT NOT NULL DEFAULT '{}'
+);
+
 CREATE TABLE IF NOT EXISTS account_watch_positions (
     account_id    INTEGER NOT NULL REFERENCES accounts(id),
     key           TEXT NOT NULL,

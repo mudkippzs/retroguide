@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en" data-era="90s">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RetroGuide · Account operator</title>
+  <link rel="stylesheet" href="/admin.css">
+  <script src="/admin.js" defer></script>
+</head>
+<body>
+<main>
+  <header>
+    <p class="eyebrow">RETROGUIDE / LOCAL OPERATOR</p>
+    <h1>Household accounts</h1>
+    <p>This separate service administers every profile. Access is limited by its
+      operator-only Tailscale policy, not by viewer accounts. PINs are readable local settings.</p>
+    <output id="status" role="status" aria-live="polite">Loading local configuration…</output>
+  </header>
+  <form id="config" autocomplete="off">
+    <section class="panel">
+      <h2>Kids channel designations</h2>
+      <p>Kids can watch only these whole channels. Empty means none.
+        No channel is automatically safe: ToonWorld includes adult nighttime programming.</p>
+      <label for="kids">Audited channel slugs, one per line</label>
+      <textarea id="kids" rows="3" spellcheck="false"
+        title="Grants every kid profile access to the full schedule of these channels, including overnight blocks. Empty denies all."></textarea>
+      <details>
+        <summary title="Lists channel identifiers from this database, not safety recommendations.">Available channel identifiers</summary>
+        <p id="inventory" class="mono">Loading…</p>
+      </details>
+    </section>
+    <div class="section-heading">
+      <h2>Configured profiles</h2>
+      <button id="add" type="button" disabled title="Stages a new adult profile with a fresh stable ID; nothing is applied until Save.">Add profile</button>
+    </div>
+    <div id="profiles"></div>
+    <section class="panel">
+      <p id="retained">Loading retained history inventory…</p>
+      <p>Removing a profile archives its database identity, revokes sessions and retains
+        text history and progress. Archived IDs cannot be reused.</p>
+      <p>Customization is stored on the profile; device-local appearance controls are not overridden.</p>
+      <div class="actions">
+        <button id="save" type="submit" disabled title="Atomically validates and applies this complete snapshot. PIN, role and disable changes revoke affected sessions.">Save and sync</button>
+        <button id="reload" type="button" title="Discards staged edits and loads the newest file revision, including viewer PIN changes.">Reload latest</button>
+      </div>
+    </section>
+  </form>
+</main>
+<template id="profile-template">
+  <section class="panel profile">
+    <div class="section-heading">
+      <h3></h3>
+      <button class="remove" type="button" title="Stages profile removal. Saving archives it and retains text history; this cannot be undone by reusing its ID.">Remove / archive</button>
+    </div>
+    <div class="fields">
+      <label>Username
+        <input data-key="username" required maxlength="80"
+          title="Profile picker name. Renaming preserves this stable ID and its history.">
+      </label>
+      <label>Readable PIN
+        <input data-key="pin" inputmode="numeric" pattern="[0-9]{4,12}" maxlength="12"
+          title="Four to twelve digits, including leading zeroes. Blank requires first-login PIN setup. Changing a PIN revokes all sessions.">
+      </label>
+      <label>Role
+        <select data-key="role" title="Adults can watch all channels; kids can watch only the global explicitly designated channels. Changing role revokes sessions.">
+          <option value="adult">Adult · all channels</option>
+          <option value="kid">Kid · designated channels only</option>
+        </select>
+      </label>
+      <label>Avatar
+        <input data-key="avatar" required maxlength="128"
+          title="Display text or emoji shown by the profile picker; this does not authenticate the profile.">
+      </label>
+      <label class="check">
+        <input data-key="enabled" type="checkbox"
+          title="Disabled profiles disappear from the picker and lose every session, but retain their PIN and history.">
+        Enabled
+      </label>
+    </div>
+    <label>Customization JSON
+      <textarea data-key="customization" rows="3" spellcheck="false"
+        title="Optional profile preferences: era (70s, 80s, 90s, 00s), crt/bw booleans, default_view (magazine or grid). Stored independently of PINs."></textarea>
+    </label>
+  </section>
+</template>
+</body>
+</html>
