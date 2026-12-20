@@ -20,10 +20,13 @@ Implementation notes
 from __future__ import annotations
 
 import json
+import hashlib
 import logging
+import math
 import mimetypes
 import os
 import re
+import secrets
 import shutil
 import socket
 import subprocess
@@ -31,14 +34,16 @@ import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from http.cookies import SimpleCookie
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse
 
 from ..config import Config
 from ..db import connect
-from .. import repo
-from ..binge import playlist
+from .. import accounts, repo
+from ..binge import playlist, account_playlist
 from ..schedule.dayparts import channel_category
 from . import mobile, web
+from . import access
 from .hls import HlsManager
 from .media import encode_chain, english_audio_map, english_subtitle
 from .procutil import kill_proc
@@ -51,6 +56,7 @@ _MOBILE_UA_RE = re.compile(r"iPhone|iPod|iPad|Android.*Mobile", re.I)
 log = logging.getLogger("tvguide.stream")
 
 _SEG_RE = re.compile(r"^seg_\d{1,6}\.ts$")
+_LIVE_CACHE_KEY = "__live_media__"
 
 # How long a single response write may block on a stalled/half-open client
 # before we tear the stream down (and reap its ffmpeg). Generous enough to
@@ -67,6 +73,67 @@ class _StreamState:
         self._sem = threading.BoundedSemaphore(self.max_streams)
         self._procs: set[subprocess.Popen] = set()
         self._lock = threading.Lock()
+        self._grants: dict[str, dict] = {}
+
+    def grant(self, token: str, account_id: int, info: dict,
+              cache_key: str, channel_slug=None) -> str:
+        """Bind cached media to one login, not just a guessable content id."""
+        key = secrets.token_urlsafe(24)
+        now = time.time()
+        with self._lock:
+            self._prune_grants(now)
+            self._grants[key] = {
+                "kind": "vod",
+                "session": hashlib.sha256(token.encode()).hexdigest(),
+                "account_id": account_id, "info": dict(info),
+                "cache_key": cache_key, "channel_slug": channel_slug,
+                "expires": now + max(86400, info["duration"] * 2),
+            }
+        return key
+
+    def _prune_grants(self, now):
+        """Caller holds the lock. Never evict an unexpired live login identity."""
+        self._grants = {k: v for k, v in self._grants.items()
+                        if v["expires"] > now}
+        if len(self._grants) >= 4096:
+            oldest_vod = next((k for k, v in self._grants.items()
+                               if v["kind"] == "vod"), None)
+            if oldest_vod is not None:
+                self._grants.pop(oldest_vod)
+
+    def live_grant(self, token: str, account_id: int) -> str:
+        """One opaque identity per login, stable across concurrent session polls.
+
+        This is not a bearer login credential: every use also requires its exact
+        valid cookie and current channel permission. Expiry is fixed, not sliding.
+        Live identities cannot be evicted by VOD traffic while still unexpired.
+        """
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        now = time.time()
+        with self._lock:
+            for key, grant in self._grants.items():
+                if (grant["kind"] == "live" and grant["expires"] > now
+                        and grant["account_id"] == account_id
+                        and secrets.compare_digest(grant["session"], digest)):
+                    return key
+            self._prune_grants(now)
+            key = secrets.token_urlsafe(24)
+            self._grants[key] = {
+                "kind": "live", "session": digest, "account_id": account_id,
+                "info": {}, "cache_key": _LIVE_CACHE_KEY, "channel_slug": None,
+                "expires": now + accounts.SESSION_SECONDS,
+            }
+            return key
+
+    def get_grant(self, key: str, token: str, account_id: int, *, kind="vod"):
+        with self._lock:
+            grant = self._grants.get(key)
+            if (grant and grant["kind"] == kind and grant["expires"] > time.time()
+                    and grant["account_id"] == account_id
+                    and secrets.compare_digest(
+                        grant["session"], hashlib.sha256(token.encode()).hexdigest())):
+                return grant
+        return None
 
     def try_acquire(self) -> bool:
         return self._sem.acquire(blocking=False)
@@ -177,6 +244,21 @@ def _prog_dict(prog) -> dict | None:
     }
 
 
+def _bind_live_playlist(data: bytes, media_session: str) -> bytes:
+    """Keep generated segment URLs bound to the playlist's original login."""
+    lines = []
+    for line in data.decode("utf-8").splitlines(keepends=True):
+        uri = line.strip()
+        parsed = urlparse(uri)
+        if not parsed.scheme and not parsed.netloc and _SEG_RE.fullmatch(parsed.path):
+            query = [(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+                     if k != "media_session"]
+            query.append(("media_session", media_session))
+            line = line.replace(uri, parsed._replace(query=urlencode(query)).geturl(), 1)
+        lines.append(line)
+    return "".join(lines).encode("utf-8")
+
+
 def _make_handler(cfg: Config, state: _StreamState, hls: HlsManager,
                   vod: VodManager):
     class Handler(BaseHTTPRequestHandler):
@@ -192,6 +274,8 @@ def _make_handler(cfg: Config, state: _StreamState, hls: HlsManager,
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "private, no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             try:
                 self.wfile.write(body)
@@ -203,6 +287,9 @@ def _make_handler(cfg: Config, state: _StreamState, hls: HlsManager,
 
         def _read_json(self) -> dict | None:
             """Parse a JSON POST body; sends 400 and returns None on junk."""
+            if self.headers.get("Content-Type", "").split(";")[0] != "application/json":
+                self._send_json({"error": "application/json required"}, 415)
+                return None
             try:
                 n = int(self.headers.get("Content-Length") or 0)
             except ValueError:
@@ -220,12 +307,185 @@ def _make_handler(cfg: Config, state: _StreamState, hls: HlsManager,
                 return None
             return data
 
+        def _session_token(self):
+            try:
+                cookies = SimpleCookie(self.headers.get("Cookie", ""))
+                value = cookies.get("retro_session")
+                return value.value if value else ""
+            except Exception:
+                return ""
+
+        def _account(self):
+            conn = connect()
+            try:
+                return accounts.session_account(conn, self._session_token())
+            finally:
+                conn.close()
+
+        def _require_account(self, *, page=False):
+            self.account = self._account()
+            if self.account:
+                # Another tab may have switched the shared cookie since this
+                # page loaded. Do not attribute its stale progress/actions to
+                # the newly authenticated viewer.
+                expected = self.headers.get("X-Retro-Account")
+                if expected is not None and expected != str(self.account["id"]):
+                    self._send_json({"error": "profile changed; sign in again"}, 401)
+                    return False
+                return True
+            if page:
+                from .accounts_ui import render_login
+                self._send(200, render_login(next_path=self.path).encode(),
+                           "text/html; charset=utf-8")
+            else:
+                self._send_json({"error": "sign in required"}, 401)
+            return False
+
+        def _allowed_channel(self, slug):
+            conn = connect()
+            try:
+                return accounts.channel_allowed(conn, self.account, slug)
+            finally:
+                conn.close()
+
+        def _require_live_media(self, slug):
+            # Native HLS/MP4 requests cannot send X-Retro-Account. A cookie alone
+            # may now belong to a different tab's login, so never upgrade an old
+            # URL implicitly to whichever profile currently owns that cookie.
+            keys = parse_qs(urlparse(self.path).query).get("media_session", [])
+            if (len(keys) != 1
+                    or state.get_grant(keys[0], self._session_token(),
+                                       self.account["id"], kind="live") is None
+                    or not self._allowed_channel(slug)):
+                self._send(404, b"gone", "text/plain")
+                return False
+            self.live_media_key = keys[0]
+            return True
+
+        def _cookie_json(self, token="", account=None):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "private, no-store")
+            cookie = (f"retro_session={token}; Path=/; HttpOnly; SameSite=Lax; "
+                      + ("Max-Age=2592000" if token else "Max-Age=0"))
+            if self.headers.get("X-Forwarded-Proto") == "https":
+                cookie += "; Secure"
+            self.send_header("Set-Cookie", cookie)
+            body = json.dumps({"ok": True, "account": account}).encode()
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _login(self):
+            body = self._read_json()
+            if body is None:
+                return
+            conn = connect()
+            try:
+                old_token = self._session_token()
+                token = accounts.authenticate(
+                    conn, int(body["account_id"]), str(body.get("pin", "")),
+                    setup=body.get("setup") is True,
+                    client_key=self.client_address[0])
+                # A switch cannot leave the browser's prior session usable.
+                accounts.logout(conn, old_token)
+                account = accounts.session_account(conn, token)
+            finally:
+                conn.close()
+            self._cookie_json(token, account)
+
+        def _logout(self):
+            conn = connect()
+            try:
+                accounts.logout(conn, self._session_token())
+            finally:
+                conn.close()
+            self._cookie_json()
+
+        def _change_pin(self):
+            body = self._read_json()
+            if body is None:
+                return
+            conn = connect()
+            try:
+                accounts.change_pin(conn, self.account["id"],
+                                    str(body.get("old_pin", "")),
+                                    str(body.get("new_pin", "")))
+            finally:
+                conn.close()
+            self._cookie_json()
+
+        def _history(self, parsed):
+            conn = connect()
+            try:
+                if parsed.path == "/api/history/accounts":
+                    if self.account["role"] != "adult":
+                        return self._send_json({"error": "adult account required"}, 403)
+                    return self._send_json({"accounts": accounts.list_history_accounts(conn)})
+                aid = int(parse_qs(parsed.query).get(
+                    "account_id", [self.account["id"]])[0])
+                if aid != self.account["id"] and self.account["role"] != "adult":
+                    return self._send_json({"error": "adult account required"}, 403)
+                query = parse_qs(parsed.query)
+                limit = int(query.get("limit", [200])[0])
+                offset = int(query.get("offset", [0])[0])
+                before_id = int(query["before_id"][0]) if "before_id" in query else None
+                if not 1 <= limit <= 500:
+                    return self._send_json({"error": "invalid history limit"}, 400)
+                rows = accounts.history(conn, aid, limit + 1, offset, before_id=before_id)
+                return self._send_json({"history": rows[:limit],
+                                        "has_more": len(rows) > limit,
+                                        "offset": offset, "limit": limit})
+            finally:
+                conn.close()
+
         # -- routing -------------------------------------------------------
         def do_GET(self):  # noqa: N802
             parsed = urlparse(self.path)
             path = parsed.path
             subs = parse_qs(parsed.query).get("subs", ["0"])[0] == "1"
             try:
+                if path == "/api/health":
+                    return self._api_health()
+                if path == "/api/accounts":
+                    conn = connect()
+                    try:
+                        return self._send_json({"accounts": accounts.list_profiles(conn)})
+                    finally:
+                        conn.close()
+                if path == "/api/session":
+                    account = self._account()
+                    media_session = (state.live_grant(self._session_token(), account["id"])
+                                     if account else None)
+                    return self._send_json({"account": account,
+                                            "media_session": media_session})
+                if path in ("/static/accounts.js", "/static/accounts.css"):
+                    return self._account_static(path.rsplit("/", 1)[-1])
+                public = ("/manifest.webmanifest", "/icon.png", "/static/hls.min.js")
+                is_page = path in ("/", "/index.html", "/m", "/d", "/login", "/embed") or (
+                    path.startswith("/c/") and len(path.strip("/").split("/")) == 2)
+                if path not in public and not self._require_account(page=is_page):
+                    return
+                if path in ("/api/history", "/api/history/accounts"):
+                    return self._history(parsed)
+                if path == "/embed":
+                    from .embed import render_embed
+                    return self._send(200, render_embed(parsed.query).encode(),
+                                      "text/html; charset=utf-8")
+                if path == "/login":
+                    return self._app()
+                # Channel resources, including logos and deep links, are
+                # authorized before looking up or revealing any metadata.
+                slug = None
+                if path.startswith("/c/"):
+                    channel_parts = [p for p in path.split("/") if p]
+                    slug = channel_parts[1] if len(channel_parts) >= 2 else ""
+                elif path.startswith("/api/schedule/"):
+                    slug = path[len("/api/schedule/"):].strip("/")
+                elif path.startswith("/logo/"):
+                    slug = path[len("/logo/"):].strip("/")
+                if slug and not self._allowed_channel(slug):
+                    return self._send(404, b"Not found", "text/plain")
                 if path in ("/", "/index.html"):
                     # Phones land on ROAMER; desktops keep the HUD. /m and /d
                     # force either surface explicitly.
@@ -283,12 +543,31 @@ def _make_handler(cfg: Config, state: _StreamState, hls: HlsManager,
                 self._send(404, b"Not found", "text/plain")
             except (BrokenPipeError, ConnectionResetError):
                 pass
+            except accounts.AccountError as exc:
+                self._send_json({"error": str(exc)}, exc.status)
+            except (ValueError, KeyError, TypeError) as exc:
+                self._send_json({"error": "bad request"}, getattr(exc, "status", 400))
             except Exception:  # noqa: BLE001 - never let a worker thread die silently
                 log.exception("request handler error for %s", self.path)
 
         def do_POST(self):  # noqa: N802
             path = urlparse(self.path).path
             try:
+                origin = self.headers.get("Origin")
+                if origin and urlparse(origin).netloc != self.headers.get("Host"):
+                    return self._send_json({"error": "cross-origin request denied"}, 403)
+                if path == "/api/login":
+                    return self._login()
+                if path == "/api/logout":
+                    if self.headers.get("X-Retro-Account") is not None and not self._require_account():
+                        return
+                    return self._logout()
+                if not self._require_account():
+                    return
+                if path == "/api/pin":
+                    return self._change_pin()
+                if path == "/api/viewing":
+                    return self._api_viewing()
                 if path == "/api/vod/play":
                     return self._api_vod_play()
                 if path == "/api/watch":
@@ -299,6 +578,10 @@ def _make_handler(cfg: Config, state: _StreamState, hls: HlsManager,
                 self._send(404, b"Not found", "text/plain")
             except (BrokenPipeError, ConnectionResetError):
                 pass
+            except accounts.AccountError as exc:
+                self._send_json({"error": str(exc)}, exc.status)
+            except (ValueError, KeyError, TypeError) as exc:
+                self._send_json({"error": "bad request"}, getattr(exc, "status", 400))
             except Exception:  # noqa: BLE001
                 log.exception("request handler error for %s", self.path)
 
@@ -312,6 +595,16 @@ def _make_handler(cfg: Config, state: _StreamState, hls: HlsManager,
             ui = cfg.ui
             page = mobile.render_mobile(era=ui.era, crt=ui.crt, bw=ui.bw)
             self._send(200, page.encode(), "text/html; charset=utf-8")
+
+        def _account_static(self, name):
+            path = os.path.join(os.path.dirname(__file__), "static", name)
+            try:
+                with open(path, "rb") as fh:
+                    data = fh.read()
+            except OSError:
+                return self._send(404, b"missing", "text/plain")
+            self._send(200, data, "text/css" if name.endswith(".css")
+                       else "application/javascript; charset=utf-8")
 
         def _static_hls(self):
             path = os.path.join(os.path.dirname(__file__), "static", "hls.min.js")
@@ -343,7 +636,7 @@ def _make_handler(cfg: Config, state: _StreamState, hls: HlsManager,
             try:
                 now = time.time()
                 channels = []
-                for c in repo.list_channels(conn):
+                for c in access.allowed_channels(conn, self.account):
                     prog = repo.program_at(conn, c.id, now)
                     after = prog.end_ts if prog else now
                     nxt = repo.next_program(conn, c.id, after)
@@ -359,6 +652,8 @@ def _make_handler(cfg: Config, state: _StreamState, hls: HlsManager,
 
         def _logo(self, slug: str):
             slug = slug.strip("/").split("?")[0]
+            if not self._allowed_channel(slug):
+                return self._send(404, b"No logo", "text/plain")
             conn = connect()
             try:
                 ch = next(
@@ -382,7 +677,7 @@ def _make_handler(cfg: Config, state: _StreamState, hls: HlsManager,
                 origin = now - 3600          # 1h of history
                 end = now + 12 * 3600        # 12h horizon
                 channels = []
-                for c in repo.list_channels(conn):
+                for c in access.allowed_channels(conn, self.account):
                     progs = repo.programs_for(conn, c.id, origin, end)
                     channels.append({
                         "slug": c.slug, "name": c.name, "accent": c.accent,
@@ -396,6 +691,8 @@ def _make_handler(cfg: Config, state: _StreamState, hls: HlsManager,
 
         def _api_schedule(self, slug: str):
             slug = slug.strip("/")
+            if not self._allowed_channel(slug):
+                return self._send(404, b"No such channel", "text/plain")
             conn = connect()
             try:
                 channel = next(
@@ -423,7 +720,8 @@ def _make_handler(cfg: Config, state: _StreamState, hls: HlsManager,
             conn = connect()
             try:
                 prog = repo.get_program(conn, pid)
-                if prog is None or not prog.title_id:
+                if (prog is None or not prog.title_id
+                        or not access.allowed_program(conn, self.account, prog)):
                     return self._send(404, b"Not found", "text/plain")
                 details = repo.get_title_details(
                     conn, prog.title_id, prog.episode_id)
@@ -448,6 +746,8 @@ def _make_handler(cfg: Config, state: _StreamState, hls: HlsManager,
             })
 
         def _now_json(self, slug: str):
+            if not self._allowed_channel(slug):
+                return self._send(404, b"Not found", "text/plain")
             conn = connect()
             try:
                 _, prog, offset, remaining = _now_program(conn, slug)
@@ -481,8 +781,7 @@ def _make_handler(cfg: Config, state: _StreamState, hls: HlsManager,
         def _api_catalog(self):
             conn = connect()
             try:
-                data = {"series": repo.catalog_series(conn),
-                        "movies": repo.catalog_movies(conn)}
+                data = access.catalog(conn, self.account)
             finally:
                 conn.close()
             self._send_json(data)
@@ -494,7 +793,7 @@ def _make_handler(cfg: Config, state: _StreamState, hls: HlsManager,
                 return self._send(404, b"Bad id", "text/plain")
             conn = connect()
             try:
-                detail = repo.series_detail(conn, tid)
+                detail = access.series_detail(conn, self.account, tid)
             finally:
                 conn.close()
             if detail is None:
@@ -518,13 +817,27 @@ def _make_handler(cfg: Config, state: _StreamState, hls: HlsManager,
             conn = connect()
             try:
                 items = []
-                for it in playlist.items(conn):
-                    n, secs = playlist.item_stats(conn, it)
+                for it in account_playlist.items(conn, self.account["id"]):
+                    if not self._queue_item_allowed(conn, it):
+                        continue
+                    if self.account["role"] == "adult":
+                        n, secs = playlist.item_stats(conn, it)
+                    else:
+                        detail = (access.series_detail(conn, self.account, it.title_id)
+                                  if it.kind != "film" else None)
+                        eps = [e for s in (detail or {}).get("seasons", [])
+                               if it.kind != "season" or s["season"] == it.season
+                               for e in s["episodes"]
+                               if (it.kind != "episode" or e["id"] == it.episode_id)
+                               and e["playable"]]
+                        n, secs = len(eps), sum(e["duration"] or 0 for e in eps)
+                        if it.kind == "film":
+                            n, secs = playlist.item_stats(conn, it)
                     d = self._queue_item_dict(it)
                     d.update({"n_files": n, "seconds": secs})
                     items.append(d)
                 expanded = [self._expanded_dict(qi)
-                            for qi in playlist.expand(conn)]
+                            for qi in self._queue_expanded(conn)]
             finally:
                 conn.close()
             self._send_json({"items": items, "expanded": expanded})
@@ -533,7 +846,8 @@ def _make_handler(cfg: Config, state: _StreamState, hls: HlsManager,
             conn = connect()
             try:
                 saved = [{"name": n, "items": c, "created_at": ts}
-                         for n, c, ts in playlist.list_saved(conn)]
+                         for n, c, ts in account_playlist.list_saved(
+                             conn, self.account["id"])]
             finally:
                 conn.close()
             self._send_json({"saved": saved})
@@ -545,31 +859,39 @@ def _make_handler(cfg: Config, state: _StreamState, hls: HlsManager,
             action = action.strip("/")
             conn = connect()
             try:
+                aid = self.account["id"]
                 if action == "add":
-                    playlist.add(conn, str(body.get("kind", "")),
-                                 int(body["title_id"]),
-                                 season=body.get("season"),
-                                 episode_id=body.get("episode_id"))
+                    from types import SimpleNamespace
+                    item = SimpleNamespace(
+                        kind=str(body.get("kind", "")), title_id=int(body["title_id"]),
+                        season=body.get("season"), episode_id=body.get("episode_id"))
+                    if not self._queue_item_allowed(conn, item):
+                        return self._send_json({"error": "not found"}, 404)
+                    account_playlist.add(conn, aid, item.kind, item.title_id,
+                                         season=item.season, episode_id=item.episode_id)
                 elif action == "remove":
-                    playlist.remove(conn, int(body["item_id"]))
+                    account_playlist.remove(conn, aid, int(body["item_id"]))
                 elif action == "move":
-                    playlist.move(conn, int(body["item_id"]),
-                                  int(body.get("delta", 0)))
+                    account_playlist.move(conn, aid, int(body["item_id"]),
+                                          int(body.get("delta", 0)))
                 elif action == "shuffle":
-                    playlist.shuffle(conn)
+                    account_playlist.shuffle(conn, aid)
                 elif action == "clear":
-                    playlist.clear(conn)
+                    account_playlist.clear(conn, aid)
                 elif action == "save":
-                    playlist.save_as(conn, str(body.get("name", "")))
+                    account_playlist.save_as(conn, aid, str(body.get("name", "")))
                 elif action == "load":
-                    playlist.load(conn, str(body.get("name", "")))
+                    account_playlist.load(conn, aid, str(body.get("name", "")))
                 elif action == "delete":
-                    playlist.delete_saved(conn, str(body.get("name", "")))
+                    account_playlist.delete_saved(conn, aid, str(body.get("name", "")))
                 elif action == "theme-random":
-                    added = playlist.theme_random(
-                        conn, tag=body.get("tag"), bucket=body.get("bucket"),
-                        kind=body.get("kind", "film"),
-                        n=int(body.get("n", 5)))
+                    if self.account["role"] == "adult":
+                        added = account_playlist.theme_random(
+                            conn, aid, tag=body.get("tag"), bucket=body.get("bucket"),
+                            kind=body.get("kind", "film"),
+                            n=max(1, min(50, int(body.get("n", 5)))))
+                    else:
+                        added = self._kids_random(conn, body)
                     return self._send_json({"added": added})
                 elif action == "next":
                     return self._api_queue_next(conn, body)
@@ -583,10 +905,60 @@ def _make_handler(cfg: Config, state: _StreamState, hls: HlsManager,
                 conn.close()
             self._send_json({"ok": True})
 
+        def _queue_item_allowed(self, conn, it):
+            if it.kind == "episode":
+                row = conn.execute("SELECT title_id FROM episodes WHERE id=?",
+                                   (it.episode_id,)).fetchone()
+                return bool(row and row["title_id"] == it.title_id and
+                            access.allowed_key(conn, self.account,
+                                               repo.episode_key(it.episode_id)))
+            if it.kind == "film":
+                return access.allowed_key(conn, self.account, repo.film_key(it.title_id))
+            if it.kind not in ("series", "season"):
+                return False
+            detail = access.series_detail(conn, self.account, it.title_id)
+            return bool(detail and any(
+                s["episodes"] for s in detail["seasons"]
+                if it.kind != "season" or s["season"] == it.season))
+
+        def _queue_expanded(self, conn):
+            return [qi for qi in account_playlist.expand(conn, self.account["id"])
+                    if access.allowed_key(
+                        conn, self.account, repo.episode_key(qi.episode_id)
+                        if qi.episode_id else repo.film_key(qi.title_id))]
+
+        def _kids_random(self, conn, body):
+            import random
+            catalog = access.catalog(conn, self.account)
+            picks = catalog["movies"] if body.get("kind", "film") == "film" else catalog["series"]
+            random.shuffle(picks)
+            added = 0
+            for item in picks:
+                title = conn.execute("SELECT tags,bucket FROM titles WHERE id=?",
+                                     (item["id"],)).fetchone()
+                if body.get("bucket") and title["bucket"] != body["bucket"]:
+                    continue
+                if body.get("tag") and body["tag"] not in json.loads(title["tags"] or "[]"):
+                    continue
+                if body.get("kind", "film") == "film":
+                    account_playlist.add(conn, self.account["id"], "film", item["id"])
+                else:
+                    detail = access.series_detail(conn, self.account, item["id"])
+                    eps = [e for s in detail["seasons"] for e in s["episodes"]
+                           if e["playable"]]
+                    if not eps:
+                        continue
+                    account_playlist.add(conn, self.account["id"], "episode",
+                                         item["id"], episode_id=random.choice(eps)["id"])
+                added += 1
+                if added >= max(1, min(50, int(body.get("n", 5)))):
+                    break
+            return added
+
         def _api_queue_next(self, conn, body: dict):
             """Server-side repeat/random advance so the logic stays in one
             place (binge.playlist.next_index)."""
-            expanded = playlist.expand(conn)
+            expanded = self._queue_expanded(conn)
             played = {int(i) for i in body.get("played", [])
                       if str(i).lstrip("-").isdigit()}
             idx = playlist.next_index(
@@ -602,10 +974,14 @@ def _make_handler(cfg: Config, state: _StreamState, hls: HlsManager,
                 return
             conn = connect()
             try:
+                channel_slug = None
                 if body.get("program_id") is not None:
                     prog = repo.get_program(conn, int(body["program_id"]))
-                    if prog is None:
+                    if not access.allowed_program(conn, self.account, prog):
                         return self._send_json({"error": "not playable"}, 404)
+                    channel_slug = conn.execute(
+                        "SELECT slug FROM channels WHERE id=?", (prog.channel_id,)
+                    ).fetchone()["slug"]
                     if prog.episode_id:
                         info = repo.episode_play_info(conn, int(prog.episode_id))
                     elif prog.title_id:
@@ -621,24 +997,31 @@ def _make_handler(cfg: Config, state: _StreamState, hls: HlsManager,
                                             "required"}, 400)
                 if info is None:
                     return self._send_json({"error": "not playable"}, 404)
+                if not access.allowed_key(conn, self.account, info["key"]):
+                    return self._send_json({"error": "not playable"}, 404)
                 kind, _si = english_subtitle(info["path"])
                 burn = bool(body.get("subs")) and kind is not None
                 key = info["key"] + ("+subs" if burn else "")
                 sess = vod.start(key, info["path"], info["duration"])
                 if sess is None:
                     return self._send_json({"error": "server busy"}, 503)
-                pos_dur = repo.get_watch(conn, info["key"])
+                pos_dur = accounts.get_watch(conn, self.account["id"], info["key"])
                 position = None
                 if pos_dur and not repo.is_watched(*pos_dur):
                     position = pos_dur[0]
                 nxt = (repo.next_episode_info(conn, info["episode_id"])
                        if info["episode_id"] else None)
+                if nxt and not access.allowed_key(conn, self.account, nxt["key"]):
+                    nxt = None
+                grant_key = state.grant(self._session_token(), self.account["id"],
+                                        info, key, channel_slug)
             finally:
                 conn.close()
             self._send_json({
                 "key": key,
-                "url": f"/v/{key}/index.m3u8",
-                "status_url": f"/v/{key}/status",
+                "url": f"/v/{grant_key}/index.m3u8",
+                "status_url": f"/v/{grant_key}/status",
+                "playback_id": grant_key,
                 "title": info["title"], "subtitle": info["subtitle"],
                 "duration": info["duration"],
                 "position": position,
@@ -653,7 +1036,18 @@ def _make_handler(cfg: Config, state: _StreamState, hls: HlsManager,
             })
 
         def _vod_file(self, key: str, name: str):
-            sess = vod.get(key) if valid_key(key) else None
+            grant = state.get_grant(key, self._session_token(), self.account["id"])
+            if grant is None:
+                return self._send(404, b"gone", "text/plain")
+            conn = connect()
+            try:
+                if (not access.allowed_key(conn, self.account, grant["info"]["key"])
+                        or (grant["channel_slug"] and not accounts.channel_allowed(
+                            conn, self.account, grant["channel_slug"]))):
+                    return self._send(404, b"gone", "text/plain")
+            finally:
+                conn.close()
+            sess = vod.get(grant["cache_key"])
             if sess is None:
                 return self._send(404, b"gone", "text/plain")
             if name == "index.m3u8":
@@ -671,11 +1065,21 @@ def _make_handler(cfg: Config, state: _StreamState, hls: HlsManager,
                          else "video/mp2t")
             if data is None:
                 return self._send(404, b"gone", "text/plain")
+            if name.endswith(".ts"):
+                conn = connect()
+                try:
+                    info = grant["info"]
+                    accounts.record_history(
+                        conn, self.account["id"], info["key"],
+                        title=info["title"], subtitle=info["subtitle"],
+                        channel_slug=grant["channel_slug"], duration=info["duration"],
+                        event="media_served",
+                        playback_id=self._history_id(key, info["key"]))
+                finally:
+                    conn.close()
             self.send_response(200)
             self.send_header("Content-Type", ctype)
-            self.send_header("Cache-Control",
-                             "no-cache" if name.endswith(".m3u8")
-                             else "max-age=3600")
+            self.send_header("Cache-Control", "private, no-store")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             try:
@@ -689,7 +1093,9 @@ def _make_handler(cfg: Config, state: _StreamState, hls: HlsManager,
                 return self._send_json({"error": "bad key"}, 400)
             conn = connect()
             try:
-                pos = repo.get_watch(conn, key)
+                if not access.allowed_key(conn, self.account, key):
+                    return self._send_json({"error": "not found"}, 404)
+                pos = accounts.get_watch(conn, self.account["id"], key)
             finally:
                 conn.close()
             self._send_json({"position": pos[0], "duration": pos[1]}
@@ -710,12 +1116,77 @@ def _make_handler(cfg: Config, state: _StreamState, hls: HlsManager,
                                        400)
             conn = connect()
             try:
-                repo.set_watch(conn, key, position, duration)
+                if not access.allowed_key(conn, self.account, key):
+                    return self._send_json({"error": "not found"}, 404)
+                info = access.play_info(conn, key)
+                if not info:
+                    return self._send_json({"error": "not found"}, 404)
+                if not math.isfinite(position) or not math.isfinite(duration):
+                    return self._send_json({"error": "invalid progress"}, 400)
+                duration = info["duration"]
+                position = max(0, min(position, duration))
+                accounts.set_watch(conn, self.account["id"], key, position, duration)
+                accounts.record_history(
+                    conn, self.account["id"], key, title=info["title"],
+                    subtitle=info["subtitle"], position=position, duration=duration,
+                    event="client_progress",
+                    playback_id=self._history_id(body.get("playback_id"), key))
             finally:
                 conn.close()
             self._send_json({"ok": True})
 
+        def _history_id(self, supplied, key):
+            # A client cannot merge another login's observations by choosing
+            # the same playback id. No raw bearer credential is persisted.
+            digest = hashlib.sha256(self._session_token().encode()).hexdigest()[:20]
+            suffix = str(supplied or key)[:100]
+            return f"{digest}:{suffix}"
+
+        def _api_viewing(self):
+            body = self._read_json()
+            if body is None:
+                return
+            slug = str(body.get("channel_slug", ""))
+            if not self._allowed_channel(slug):
+                return self._send_json({"error": "not found"}, 404)
+            conn = connect()
+            try:
+                if body.get("program_id") is not None:
+                    prog = repo.get_program(conn, int(body["program_id"]))
+                    row = conn.execute("SELECT id FROM channels WHERE slug=?",
+                                       (slug,)).fetchone()
+                    if (not prog or not row or prog.channel_id != row["id"]
+                            or not access.allowed_program(conn, self.account, prog)):
+                        return self._send_json({"error": "not found"}, 404)
+                else:
+                    _, prog, _, _ = _now_program(conn, slug)
+                if not prog:
+                    return self._send_json({"error": "off air"}, 404)
+                position = float(body.get("position", 0))
+                if not math.isfinite(position):
+                    return self._send_json({"error": "invalid progress"}, 400)
+                self._observe_program(
+                    conn, prog, slug, "client_progress",
+                    position=max(0, min(position, prog.duration_sec)),
+                    playback_id=body.get("playback_id"))
+            finally:
+                conn.close()
+            self._send_json({"ok": True})
+
+        def _observe_program(self, conn, prog, slug, event, position=0, playback_id=None):
+            key = (repo.episode_key(prog.episode_id) if prog.episode_id
+                   else repo.film_key(prog.title_id))
+            media_key = getattr(self, "live_media_key", None)
+            default_playback = f"{media_key}:{prog.id}" if media_key else f"{slug}:{prog.id}"
+            accounts.record_history(
+                conn, self.account["id"], key, title=prog.display_title,
+                subtitle=prog.subtitle or "", channel_slug=slug,
+                position=position, duration=prog.duration_sec, event=event,
+                playback_id=self._history_id(playback_id, default_playback))
+
         def _hls_playlist(self, slug: str, subs: bool = False):
+            if not self._require_live_media(slug):
+                return
             data = hls.playlist(slug, subs)
             if data is None:
                 self.send_response(503)
@@ -728,6 +1199,7 @@ def _make_handler(cfg: Config, state: _StreamState, hls: HlsManager,
                 except OSError:
                     pass
                 return
+            data = _bind_live_playlist(data, self.live_media_key)
             self.send_response(200)
             self.send_header("Content-Type", "application/vnd.apple.mpegurl")
             self.send_header("Cache-Control", "no-cache, no-store")
@@ -739,12 +1211,22 @@ def _make_handler(cfg: Config, state: _StreamState, hls: HlsManager,
                 pass
 
         def _hls_segment(self, slug: str, name: str):
-            data = hls.segment(slug, name)
+            if not self._require_live_media(slug):
+                return
+            data, prog = hls.segment_with_program(slug, name)
             if data is None:
                 return self._send(404, b"gone", "text/plain")
+            conn = connect()
+            try:
+                if prog:
+                    self._observe_program(conn, prog, slug, "media_served")
+            finally:
+                conn.close()
             self._send(200, data, "video/mp2t")
 
         def _live(self, slug: str, subs: bool = False):
+            if not self._require_live_media(slug):
+                return
             conn = connect()
             try:
                 _, prog, offset, remaining = _now_program(conn, slug)
@@ -795,6 +1277,7 @@ def _make_handler(cfg: Config, state: _StreamState, hls: HlsManager,
 
             sent = 0
             t0 = time.monotonic()
+            last_check = 0
             try:
                 self.send_response(200)
                 self.send_header("Content-Type", "video/mp4")
@@ -804,6 +1287,24 @@ def _make_handler(cfg: Config, state: _StreamState, hls: HlsManager,
                     chunk = proc.stdout.read(65536)
                     if not chunk:
                         break
+                    if time.monotonic() - last_check > 2:
+                        # Continuous MP4 has no next segment request on which
+                        # to enforce disable/logout or permission changes.
+                        current = self._account()
+                        if (not current or not self._allowed_channel(slug)
+                                or state.get_grant(
+                                    self.live_media_key, self._session_token(),
+                                    self.account["id"], kind="live") is None):
+                            break
+                        conn = connect()
+                        try:
+                            self._observe_program(
+                                conn, prog, slug, "media_served",
+                                position=min(prog.duration_sec, offset +
+                                             time.monotonic() - t0))
+                        finally:
+                            conn.close()
+                        last_check = time.monotonic()
                     self.wfile.write(chunk)
                     sent += len(chunk)
             except (BrokenPipeError, ConnectionResetError, socket.timeout):

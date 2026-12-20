@@ -68,6 +68,7 @@ class HlsSession:
                  subs: bool = False):
         self.slug = slug
         self.program_id = program.id
+        self.program = program
         self.subs = subs
         self.cfg = cfg
         self.dir = Path(tempfile.mkdtemp(prefix=f"rg-hls-{slug}-"))
@@ -191,12 +192,20 @@ class HlsManager:
         return sess.read_playlist()
 
     def segment(self, slug: str, name: str) -> bytes | None:
+        return self.segment_with_program(slug, name)[0]
+
+    def segment_with_program(self, slug: str, name: str):
+        """Return the actual encoded program, not the current wall-clock one.
+
+        A buffered segment can belong to the previous slot. Keep its snapshot
+        even if a schedule rebuild has replaced/reused database program ids.
+        """
         with self._lock:
             sess = self._sessions.get(slug)
-        if sess is None:
-            return None
-        sess.touch()
-        return sess.read_segment(name)
+            if sess is None:
+                return None, None
+            sess.touch()
+            return sess.read_segment(name), sess.program
 
     def _teardown(self, slug: str, sess: HlsSession) -> None:
         """Stop a session and free its registry slot + concurrency token.

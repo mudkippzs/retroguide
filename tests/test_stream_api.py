@@ -9,7 +9,10 @@ import pytest
 from tvguide.config import Config
 from tvguide.db import connect as db_connect, init_db
 from tvguide.stream import server as srv
+from tvguide import accounts
 from helpers import add_movie, add_series
+
+_COOKIES = {}
 
 
 @pytest.fixture
@@ -18,6 +21,8 @@ def api(tmp_path, monkeypatch):
     db = tmp_path / "test.db"
     conn = db_connect(db)
     init_db(conn)
+    aid = accounts.create_account(conn, "Viewer", role="adult", avatar="🦊")
+    token = accounts.authenticate(conn, aid, "1234", setup=True, client_key="test")
     conn.close()
     monkeypatch.setattr(srv, "connect", lambda: db_connect(db))
     cfg = Config()
@@ -33,19 +38,25 @@ def api(tmp_path, monkeypatch):
     sock.close()
     server.port = port
     server.start()
-    yield f"http://127.0.0.1:{port}", db
+    base = f"http://127.0.0.1:{port}"
+    _COOKIES[base] = f"retro_session={token}"
+    yield base, db
+    _COOKIES.pop(base, None)
     server.stop()
 
 
 def _get(base, path):
-    with urllib.request.urlopen(base + path, timeout=10) as r:
+    req = urllib.request.Request(base + path,
+                                 headers={"Cookie": _COOKIES.get(base, "")})
+    with urllib.request.urlopen(req, timeout=10) as r:
         return json.loads(r.read())
 
 
 def _post(base, path, body):
     req = urllib.request.Request(
         base + path, data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json"}, method="POST")
+        headers={"Content-Type": "application/json",
+                 "Cookie": _COOKIES.get(base, "")}, method="POST")
     with urllib.request.urlopen(req, timeout=10) as r:
         return json.loads(r.read())
 
@@ -107,14 +118,18 @@ def test_queue_flow(api, media_root):
     assert _get(base, "/api/queue/saved")["saved"] == []
 
 
-def test_watch_positions(api):
-    base, _ = api
-    j = _get(base, "/api/watch/ep:5")
+def test_watch_positions(api, media_root):
+    base, db = api
+    conn = db_connect(db)
+    mid = add_movie(conn, media_root, "Watch Film")
+    conn.close()
+    key = f"film:{mid}"
+    j = _get(base, "/api/watch/" + key)
     assert j["position"] is None
     assert _post(base, "/api/watch",
-                 {"key": "ep:5", "position": 120.0, "duration": 1300.0})["ok"]
-    j = _get(base, "/api/watch/ep:5")
-    assert j["position"] == 120.0 and j["duration"] == 1300.0
+                 {"key": key, "position": 120.0, "duration": 1300.0})["ok"]
+    j = _get(base, "/api/watch/" + key)
+    assert j["position"] == 120.0 and j["duration"] > 120
     # Keys are validated, never pathed.
     with pytest.raises(urllib.error.HTTPError) as exc:
         _post(base, "/api/watch", {"key": "../x", "position": 1, "duration": 2})
@@ -132,7 +147,8 @@ def test_vod_play_unknown_and_gone(api):
 
 
 def _get_ua(base, path, ua):
-    req = urllib.request.Request(base + path, headers={"User-Agent": ua})
+    req = urllib.request.Request(base + path, headers={
+        "User-Agent": ua, "Cookie": _COOKIES.get(base, "")})
     with urllib.request.urlopen(req, timeout=10) as r:
         return r.read()
 

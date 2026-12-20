@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import random
+import uuid
 from datetime import datetime, timedelta
 
 from PySide6.QtCore import QSize, Qt, QTimer
@@ -11,7 +12,9 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
+    QMenu,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -21,11 +24,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import theme
-from .. import repo
+from .. import accounts, repo
+from ..binge import account_playlist
 from ..config import Config
-from ..schedule.dayparts import channel_category
 from ..db import connect, get_meta, init_db, set_meta
+from ..stream.access import allowed_key, allowed_program
+from . import theme
+from .account_dialog import AccountDialog, ChangePinDialog, profile_value
 from .guide_view import GridView, MagazineView
 from .health import HealthDots
 from .library_view import LibraryPanel
@@ -48,12 +53,242 @@ _SLEEP_STEPS = (0, 30, 60, 90, 120)
 _log = logging.getLogger("tvguide.ui")
 
 
+class AccountSettingsDialog(SettingsDialog):
+    """Recheck the opening adult session before persisting shared configuration."""
+
+    def __init__(self, cfg, owner):
+        self.owner = owner
+        self._opening_token = owner.session_token
+        super().__init__(cfg, owner)
+
+    def _on_save(self) -> None:
+        if self.owner.session_token == self._opening_token and self.owner._can_manage():
+            super()._on_save()
+        else:
+            self.reject()
+
+
+class AccountLibraryPanel(LibraryPanel):
+    """Reuse library chrome without ever touching the legacy shared queue.
+
+    Kept here because the account client owns this adaptation, not LibraryPanel's
+    existing standalone API. Catalog references are filtered by concrete media
+    keys, not by title/category; only scheduled kids media can pass the policy.
+    """
+
+    def __init__(self, conn, owner):
+        self.owner = owner
+        super().__init__(conn)
+
+    @property
+    def account_id(self):
+        return self.owner.account_id
+
+    def _active(self) -> bool:
+        return self.owner._valid_session()
+
+    def _call(self, name, *args, **kwargs):
+        if not self._active():
+            return None
+        try:
+            result = getattr(account_playlist, name)(
+                self.conn, self.account_id, *args, **kwargs)
+        except (ValueError, KeyError) as exc:
+            self.owner.status_lbl.setText(str(exc))
+            return None
+        self.conn.commit()
+        return result
+
+    def reload(self) -> None:
+        if not self.owner.profile:
+            self.tree.clear()
+            self.queue_list.clear()
+            self.play_btn.setEnabled(False)
+            return
+        super().reload()
+
+    def _populate_tree(self) -> None:
+        super()._populate_tree()
+        role = Qt.ItemDataRole.UserRole
+        for root_idx in range(self.tree.topLevelItemCount()):
+            root = self.tree.topLevelItem(root_idx)
+            for idx in reversed(range(root.childCount())):
+                node = root.child(idx)
+                kind, title_id, _season, _ep = node.data(0, role)
+                if kind == "film":
+                    permitted = self.owner._key_allowed(repo.film_key(title_id))
+                else:
+                    count = sum(self.owner._key_allowed(repo.episode_key(r["id"]))
+                                for r in self.conn.execute(
+                                    "SELECT id FROM episodes WHERE title_id=?", (title_id,)))
+                    permitted = count > 0
+                    name = self.conn.execute(
+                        "SELECT name FROM titles WHERE id=?", (title_id,)).fetchone()["name"]
+                    node.setText(0, f"{name} · {count} available eps")
+                if not permitted:
+                    root.takeChild(idx)
+
+    def _lazy_load(self, node) -> None:
+        if not node.data(0, Qt.ItemDataRole.UserRole):
+            return
+        super()._lazy_load(node)
+        if node.data(0, Qt.ItemDataRole.UserRole)[0] != "series":
+            return
+        for s in reversed(range(node.childCount())):
+            season = node.child(s)
+            for e in reversed(range(season.childCount())):
+                ep = season.child(e)
+                data = ep.data(0, Qt.ItemDataRole.UserRole)
+                if not data or not self.owner._key_allowed(repo.episode_key(data[3])):
+                    season.takeChild(e)
+            if not season.childCount():
+                node.takeChild(s)
+
+    def refresh_queue(self) -> None:
+        from PySide6.QtWidgets import QListWidgetItem
+
+        self.queue_list.clear()
+        its = [item for item in (self._call("items") or []) if self._item_allowed(item)]
+        for item in its:
+            row = QListWidgetItem(item.label)
+            row.setData(Qt.ItemDataRole.UserRole, item.id)
+            row.setToolTip("This viewer's queue entry; playback rechecks media access.")
+            self.queue_list.addItem(row)
+        self.queue_head.setText(f"MY QUEUE · {len(its)} items")
+        self.play_btn.setEnabled(bool(its))
+        self.queueChanged.emit()
+
+    def _item_allowed(self, item) -> bool:
+        if item.kind == "film":
+            return self.owner._key_allowed(repo.film_key(item.title_id))
+        if item.kind == "episode":
+            return self.owner._key_allowed(repo.episode_key(item.episode_id))
+        sql = "SELECT id FROM episodes WHERE title_id=?"
+        params = [item.title_id]
+        if item.kind == "season":
+            sql += " AND season=?"
+            params.append(item.season)
+        return any(self.owner._key_allowed(repo.episode_key(row["id"]))
+                   for row in self.conn.execute(sql, params))
+
+    def _add_node(self, node) -> None:
+        data = node.data(0, Qt.ItemDataRole.UserRole)
+        if not data or data[0] == "root":
+            return
+        kind, title_id, season, episode_id = data
+        if (kind in ("series", "season")
+                and profile_value(self.owner.profile, "role") != "adult"):
+            sql = "SELECT id FROM episodes WHERE title_id=?"
+            params = [title_id]
+            if kind == "season":
+                sql += " AND season=?"
+                params.append(season)
+            sql += " ORDER BY season, episode"
+            for row in self.conn.execute(sql, params).fetchall():
+                if self.owner._key_allowed(repo.episode_key(row["id"])):
+                    self._call("add", "episode", title_id, episode_id=row["id"])
+        elif kind in ("series", "season") or self.owner._key_allowed(
+                repo.episode_key(episode_id) if episode_id else repo.film_key(title_id)):
+            self._call("add", kind, title_id, season=season, episode_id=episode_id)
+        self.refresh_queue()
+
+    def _move(self, delta: int) -> None:
+        iid = self._selected_item_id()
+        if iid is not None:
+            self._call("move", iid, delta)
+            self.refresh_queue()
+
+    def _remove(self) -> None:
+        iid = self._selected_item_id()
+        if iid is not None:
+            self._call("remove", iid)
+            self.refresh_queue()
+
+    def _shuffle(self) -> None:
+        self._call("shuffle")
+        self.refresh_queue()
+
+    def _clear(self) -> None:
+        self._call("clear")
+        self.refresh_queue()
+
+    def _theme_random(self) -> None:
+        n, ok = QInputDialog.getInt(self, "Surprise queue", "Number of picks:", 5, 1, 50)
+        if ok:
+            if profile_value(self.owner.profile, "role") == "adult":
+                self._call("theme_random", n=n)
+            else:
+                # The storage facade isolates ownership, not content permissions.
+                pool = [
+                    ("film", row["id"], None)
+                    for row in self.conn.execute("SELECT id FROM titles WHERE kind='movie'")
+                    if self.owner._key_allowed(repo.film_key(row["id"]))]
+                pool.extend(
+                    ("episode", row["title_id"], row["id"])
+                    for row in self.conn.execute("SELECT id,title_id FROM episodes")
+                    if self.owner._key_allowed(repo.episode_key(row["id"])))
+                for kind, title_id, ep in random.sample(pool, min(n, len(pool))):
+                    self._call("add", kind, title_id, episode_id=ep)
+            self.refresh_queue()
+
+    def _save(self) -> None:
+        name, ok = QInputDialog.getText(self, "Save my playlist", "Playlist name:")
+        if ok and name.strip():
+            self._call("save_as", name.strip())
+
+    def _load(self) -> None:
+        saved = self._call("list_saved") or []
+        if not saved:
+            return
+        names = [entry[0] for entry in saved]
+        name, ok = QInputDialog.getItem(self, "My playlists", "Playlist:", names, 0, False)
+        if ok:
+            self._call("load", name)
+            self.refresh_queue()
+
+    def _browser_menu(self, pos) -> None:
+        if not self._active():
+            return
+        if self.owner._can_manage():
+            super()._browser_menu(pos)
+            return
+        # Child viewers can enqueue permitted media, never inspect scheduler rules.
+        node = self.tree.itemAt(pos)
+        data = node.data(0, Qt.ItemDataRole.UserRole) if node is not None else None
+        if not data or data[0] in (None, "root") or data[1] is None:
+            return
+        menu = QMenu(self)
+        action = menu.addAction("Add to my queue")
+        action.setToolTip("Add permitted media to this viewer's private queue.")
+        if menu.exec(self.tree.viewport().mapToGlobal(pos)) == action:
+            self._add_node(node)
+
+    def _channel_rule_menus(self, menu: QMenu, title_id: int) -> dict:
+        # Guard the inherited entry point before it reads any channel metadata.
+        if not self.owner._can_manage():
+            return {}
+        return super()._channel_rule_menus(menu, title_id)
+
+    def _apply_rule(self, title_id: int, scope: str, *args) -> None:
+        # Revalidate after QMenu.exec(): a session can expire while a menu is open.
+        if not self.owner._can_manage():
+            return
+        super()._apply_rule(title_id, scope, *args)
+        self.conn.commit()
+
+
 class MainWindow(QWidget):
     def __init__(self, cfg: Config):
         super().__init__()
         self.cfg = cfg
         self.conn = connect()
         init_db(self.conn)
+        self.profile = None
+        self.session_token = None
+        self._account_dialog = None
+        self._settings_dialog = None
+        self._playback = None
+        self._closing = False
         self.setObjectName("root")
         self.setWindowTitle("RetroGuide")
         self.resize(1480, 920)
@@ -64,8 +299,6 @@ class MainWindow(QWidget):
         self.prev_channel: repo.ChannelInfo | None = None
         self.current_program: repo.Program | None = None
         self._timeshift = False
-        self._cat_filter = "all"
-        self._hidden_channels: set[str] = set()
         self.day_index = 0
         self.origin_ts = 0.0
         self.worker: Worker | None = None
@@ -90,13 +323,16 @@ class MainWindow(QWidget):
 
         self._build_main_page()
         self._build_setup_page()
+        self._build_signed_out_page()
+        self._update_management_controls()
 
         self.clock_timer = QTimer(self)
         self.clock_timer.timeout.connect(self._tick)
         self.clock_timer.start(1000)
         self._tick_count = 0
 
-        self.reload()
+        self._stack.setCurrentIndex(2)
+        QTimer.singleShot(0, self._show_account_picker)
 
     # ====================================================================
     # Layout
@@ -124,7 +360,7 @@ class MainWindow(QWidget):
         self.player.video.loadFailed.connect(self._on_play_error)
         self.player.apply_skin(self.cfg.ui.crt, self.cfg.ui.bw)
         self.guide_panel = self._build_guide_panel()
-        self.library = LibraryPanel(self.conn)
+        self.library = AccountLibraryPanel(self.conn, self)
         self.library.playRequested.connect(self._binge_play_from_top)
         self.library.ruleChanged.connect(self.status_lbl.setText)
         # Binge playback state: expanded queue + cursor, active in Binge mode.
@@ -134,7 +370,6 @@ class MainWindow(QWidget):
         self._binge_played: set[int] = set()
         self._binge_history: list[int] = []
         self._binge_watch_key: str | None = None
-        self.player.video.positionChanged.connect(self._save_binge_watch)
 
         # Body host is re-laid-out between wide (side-by-side) and compact
         # (stacked) without destroying the child widgets.
@@ -212,17 +447,15 @@ class MainWindow(QWidget):
         self.last_btn.clicked.connect(self._last_channel)
         bar.addWidget(self.last_btn)
 
-        self.cat_btn = QPushButton("ALL")
-        self.cat_btn.setToolTip(
-            "Channel categories: all, kids (hides adult-only), or adult (hides kid channels)")
-        self.cat_btn.clicked.connect(self._cycle_category)
-        bar.addWidget(self.cat_btn)
-        self.user_btn = QPushButton("ME")
+        self.user_btn = QPushButton("Sign in")
         self.user_btn.setToolTip(
-            "User mode: hide or show the current channel for this desktop only. "
-            "The shared schedule does not change.")
-        self.user_btn.clicked.connect(self._toggle_hide_current)
+            "Switch viewer or sign out; playback and private state are cleared first.")
+        self.user_btn.clicked.connect(self._switch_account)
         bar.addWidget(self.user_btn)
+        self.pin_btn = QPushButton("My PIN")
+        self.pin_btn.setToolTip("Change only your own PIN using your current PIN.")
+        self.pin_btn.clicked.connect(self._change_own_pin)
+        bar.addWidget(self.pin_btn)
 
         self.sleep_btn = QPushButton("\U0001f319 Sleep")
         self.sleep_btn.setToolTip("Sleep timer: cycle 30/60/90/120 min / off (S)")
@@ -364,12 +597,14 @@ class MainWindow(QWidget):
         self.setup_btn.setObjectName("accent")
         self.setup_btn.clicked.connect(lambda: self._start_setup(full=True))
         bl.addWidget(self.setup_btn)
+        self._setup_task_buttons = [self.setup_btn]
 
         row = QHBoxLayout()
         for label, fn in (("Scan", task_scan), ("Probe", task_probe),
                           ("Enrich", task_enrich), ("Schedule", task_schedule)):
             b = QPushButton(label)
             b.clicked.connect(lambda _=False, f=fn, n=label: self._run_task(f, n))
+            self._setup_task_buttons.append(b)
             row.addWidget(b)
         bl.addLayout(row)
 
@@ -384,15 +619,178 @@ class MainWindow(QWidget):
     # ====================================================================
     # Data loading
     # ====================================================================
+    @property
+    def account_id(self):
+        return profile_value(self.profile, "id") if self.profile else None
+
+    def _meta_key(self, name: str) -> str:
+        if self.account_id is None:
+            raise PermissionError("No signed-in viewer")
+        return f"account:{self.account_id}:qt:{name}"
+
+    def _get_ui_meta(self, name: str):
+        return get_meta(self.conn, self._meta_key(name))
+
+    def _set_ui_meta(self, name: str, value: str) -> None:
+        if self.profile:
+            set_meta(self.conn, self._meta_key(name), value)
+            self.conn.commit()
+
+    def _build_signed_out_page(self) -> None:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.addStretch()
+        label = QLabel("Choose who's watching to open your guide and private queue.")
+        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(label)
+        button = QPushButton("Who's watching?")
+        button.setToolTip("Sign in with a configured viewer and PIN; no PIN is remembered.")
+        button.clicked.connect(self._show_account_picker)
+        layout.addWidget(button)
+        layout.addStretch()
+        self._stack.addWidget(page)
+
+    def _show_account_picker(self) -> None:
+        if self._closing or self.profile or self._account_dialog is not None:
+            return
+        dialog = AccountDialog(
+            self.conn, self, selected_id=get_meta(self.conn, "qt_selected_account"))
+        self._account_dialog = dialog
+        dialog.accepted.connect(self._account_signed_in)
+        dialog.finished.connect(self._picker_finished)
+        dialog.open()
+
+    def _picker_finished(self, _result) -> None:
+        dialog, self._account_dialog = self._account_dialog, None
+        if dialog is not None:
+            dialog.deleteLater()
+
+    def _account_signed_in(self) -> None:
+        dialog = self._account_dialog
+        if dialog is None or not dialog.token or dialog.profile is None:
+            return
+        self.session_token, self.profile = dialog.token, dialog.profile
+        set_meta(self.conn, "qt_selected_account", str(self.account_id))
+        self.conn.commit()
+        self.user_btn.setText(
+            f"{profile_value(self.profile, 'avatar', '🐱')} "
+            f"{profile_value(self.profile, 'name', 'Viewer')} · Switch")
+        self.reload()
+        self._apply_layout(force=True)
+
+    def _valid_session(self) -> bool:
+        if not self.session_token:
+            return False
+        current = accounts.session_account(self.conn, self.session_token)
+        if current is None:
+            self._switch_account()
+            return False
+        self.profile = current
+        return True
+
+    def _can_manage(self) -> bool:
+        """Shared desktop tools require a live adult session, not a cached role."""
+        return self._valid_session() and profile_value(self.profile, "role") == "adult"
+
+    def _management_task_buttons(self) -> tuple:
+        return (self.rebuild_btn, self.refresh_btn, self.blurb_btn, self.addnew_btn,
+                *self._setup_task_buttons)
+
+    def _update_management_controls(self) -> None:
+        adult = bool(self.profile and profile_value(self.profile, "role") == "adult")
+        idle = not (self.worker and self.worker.isRunning())
+        for button in self._management_task_buttons():
+            button.setVisible(adult)
+            button.setEnabled(adult and idle)
+        for button in (self.settings_btn, self.stream_btn):
+            button.setVisible(adult)
+            button.setEnabled(adult)
+
+    def _switch_account(self) -> None:
+        token, self.session_token = self.session_token, None
+        # Clear identity before stop() emits queued transport callbacks.
+        self.profile = None
+        if self._settings_dialog is not None:
+            self._settings_dialog.reject()
+        for menu in self.library.findChildren(QMenu):
+            menu.close()
+        self._update_management_controls()
+        self._playback = None
+        self._binge_watch_key = None
+        self.current_program = self.current_channel = self.prev_channel = None
+        self._timeshift = False
+        self._binge_queue.clear()
+        self._binge_played.clear()
+        self._binge_history.clear()
+        self._binge_idx = -1
+        self._num_timer.stop()
+        self._num_buffer = ""
+        self._sleep_deadline = None
+        self._sleep_idx = 0
+        self.sleep_btn.setText("🌙 Sleep")
+        self.player.clear_private_state()
+        self.status_lbl.clear()
+        self.setup_status.clear()
+        self.channels = []
+        self._populate_channels()
+        self.magazine.populate([], datetime.now().timestamp())
+        self.magazine._last_now_row = None
+        self.grid.populate([], {}, 0, 0, datetime.now().timestamp())
+        self.guide_title.setText("GUIDE")
+        self.library.search.clear()
+        self.library.tree.clear()
+        self.library.queue_list.clear()
+        self.library.queue_head.setText("MY QUEUE")
+        self.library.play_btn.setEnabled(False)
+        self.library.repeat_btn.setChecked(False)
+        self.library.random_btn.setChecked(False)
+        self.user_btn.setText("Sign in")
+        self.guide_stack.setCurrentIndex(0)
+        self.view_mag_btn.setChecked(True)
+        self._binge_mode = False
+        self.mode_tv_btn.setChecked(True)
+        for control in (self.view_mag_btn, self.view_grid_btn, self.surprise_btn,
+                        self.player.live_btn):
+            control.show()
+        self._apply_layout(force=True)
+        if self.isFullScreen():
+            self._toggle_fullscreen()
+        self._stack.setCurrentIndex(2)
+        if token:
+            accounts.logout(self.conn, token)
+            self.conn.commit()
+        QTimer.singleShot(0, self._show_account_picker)
+
+    def _change_own_pin(self) -> None:
+        if self._valid_session():
+            ChangePinDialog(self.conn, self.session_token, self).exec()
+            # A PIN change may invalidate every session, including this one.
+            self._valid_session()
+
+    def _key_allowed(self, key: str) -> bool:
+        return bool(self.profile and allowed_key(self.conn, self.profile, key))
+
+    def _program_allowed(self, program: repo.Program) -> bool:
+        return bool(self.profile and allowed_program(self.conn, self.profile, program))
+
     def reload(self) -> None:
+        if not self._valid_session():
+            return
         self.conn.commit()
         self.health.check()
         self.library.reload()
+        self._update_management_controls()
         if not repo.has_schedule(self.conn):
+            if not self._can_manage():
+                self.setup_status.setText(
+                    "The schedule is not ready. An adult can prepare the library.")
             self._stack.setCurrentIndex(1)
             return
         self._stack.setCurrentIndex(0)
-        self.channels = repo.list_channels(self.conn)
+        self.channels = [ch for ch in repo.list_channels(self.conn)
+                         if self._channel_visible(ch)]
+        if self.current_channel not in self.channels:
+            self.current_channel = None
         bounds = repo.schedule_bounds(self.conn)
         if bounds:
             self.origin_ts = bounds[0]
@@ -400,25 +798,19 @@ class MainWindow(QWidget):
         self.day_index = self._today_index()
         # Restore the last-watched channel across restarts (falls back to #1).
         if self.channels and self.current_channel is None:
-            last = get_meta(self.conn, "last_channel")
+            last = self._get_ui_meta("last_channel")
             self.current_channel = next(
                 (c for c in self.channels if c.slug == last), None) or self.channels[0]
-        prev = get_meta(self.conn, "prev_channel")
+        prev = self._get_ui_meta("prev_channel")
         self.prev_channel = next(
             (c for c in self.channels if c.slug == prev), None)
         if (self.prev_channel and self.current_channel
                 and self.prev_channel.id == self.current_channel.id):
             self.prev_channel = None
-        saved_cat = get_meta(self.conn, "cat_filter")
-        if saved_cat in ("all", "kids", "adult"):
-            self._cat_filter = saved_cat
-        hidden = get_meta(self.conn, "hidden_channels") or ""
-        self._hidden_channels = {s for s in hidden.split(",") if s}
-        self.cat_btn.setText(self._cat_filter.upper() if self._cat_filter != "all" else "ALL")
         self._populate_channels()
         self._populate_days()
         # Restore the last guide view (magazine vs grid).
-        last_view = get_meta(self.conn, "last_view")
+        last_view = self._get_ui_meta("last_view")
         if last_view in ("0", "1"):
             idx = int(last_view)
             (self.view_mag_btn if idx == 0 else self.view_grid_btn).setChecked(True)
@@ -430,7 +822,8 @@ class MainWindow(QWidget):
     # Layout modes (wide vs compact / portrait)
     # ====================================================================
     def _resolve_layout(self) -> str:
-        pref = (self.cfg.ui.layout or "auto").strip().lower()
+        pref = ((self._get_ui_meta("layout") if self.profile else None)
+                or self.cfg.ui.layout or "auto").strip().lower()
         if pref in ("compact", "vertical", "portrait"):
             return "compact"
         if pref in ("wide", "landscape", "horizontal"):
@@ -549,8 +942,14 @@ class MainWindow(QWidget):
         self.channel_box.addStretch()
 
     def _set_mode(self, binge: bool) -> None:
+        if not self._valid_session():
+            return
         if binge == self._binge_mode:
             return
+        self._playback = None
+        self._binge_watch_key = None
+        self.current_program = None
+        self.player.clear_private_state()
         self._binge_mode = binge
         # Context-aware chrome: guide controls only make sense on TV.
         for w in (self.view_mag_btn, self.view_grid_btn, self.surprise_btn):
@@ -572,17 +971,17 @@ class MainWindow(QWidget):
     # Binge playback
     # ====================================================================
     def _save_binge_watch(self, position: float) -> None:
-        if not self._binge_mode or not self._binge_watch_key:
-            return
-        dur = self.player.video.duration() if hasattr(self.player.video, "duration") else 0.0
-        if not dur:
-            dur = getattr(self.player, "_duration", 0.0) or 0.0
-        if dur:
-            repo.set_watch(self.conn, self._binge_watch_key, position, dur)
+        # Compatibility entry point; progress comes from actual player telemetry,
+        # not a seek/loading signal's unverified argument.
+        self._record_progress()
 
     def _binge_play_from_top(self) -> None:
-        from ..binge import playlist
-        queue = playlist.expand(self.conn)
+        if not self._valid_session():
+            return
+        queue = [item for item in account_playlist.expand(self.conn, self.account_id)
+                 if self._key_allowed(repo.episode_key(item.episode_id) if item.episode_id
+                                      else repo.film_key(item.title_id))]
+        self.conn.commit()
         if not queue:
             self.player.show_error("Queue is empty — add something from the library")
             return
@@ -593,7 +992,7 @@ class MainWindow(QWidget):
         self._binge_advance(1)
 
     def _play_binge(self, idx: int) -> None:
-        if not self._binge_queue:
+        if not self._valid_session() or not self._binge_queue:
             return
         idx = max(0, min(len(self._binge_queue) - 1, idx))
         if self._binge_idx >= 0 and self._binge_idx != idx:
@@ -605,11 +1004,17 @@ class MainWindow(QWidget):
         self.player.static_wipe()
         key = (repo.episode_key(qi.episode_id) if qi.episode_id
                else repo.film_key(qi.title_id))
+        if not self._key_allowed(key):
+            self._playback = None
+            self.player.clear_private_state()
+            self.player.show_error("This item is no longer available to this viewer")
+            return
         start_sec = 0.0
-        watched = repo.get_watch(self.conn, key)
+        watched = accounts.get_watch(self.conn, self.account_id, key)
         if watched and not repo.is_watched(*watched) and watched[0] > 30:
             start_sec = watched[0]
         self._binge_watch_key = key
+        self._begin_playback(key, qi.display_title, qi.subtitle, None)
         self.player.video.play(qi.path, start_sec)
         self.player.set_now_playing("BINGE", qi.display_title, qi.subtitle)
         nxt_idx = self._binge_peek_next()
@@ -647,12 +1052,7 @@ class MainWindow(QWidget):
             self._play_binge(nxt)
 
     def _toggle_compact(self) -> None:
-        # Explicit preference (leaves "auto" behind so the choice sticks).
-        self.cfg.ui.layout = "wide" if self._layout_mode == "compact" else "compact"
-        try:
-            self.cfg.save()
-        except OSError:
-            pass
+        self._set_ui_meta("layout", "wide" if self._layout_mode == "compact" else "compact")
         self._apply_layout(force=True)
 
     def resizeEvent(self, event):  # noqa: ANN001
@@ -735,25 +1135,33 @@ class MainWindow(QWidget):
         return start, start + 86400
 
     def _refresh_guide(self) -> None:
-        if not self.current_channel:
+        if not self.current_channel or not self._channel_visible(self.current_channel):
+            self.magazine.populate([], datetime.now().timestamp())
+            self.grid.populate([], {}, 0, 0, datetime.now().timestamp())
             return
         now = datetime.now().timestamp()
         if self.guide_stack.currentIndex() == 0:
             start, end = self._day_window()
-            programs = repo.programs_for(self.conn, self.current_channel.id, start, end)
+            programs = [p for p in repo.programs_for(
+                self.conn, self.current_channel.id, start, end) if self._program_allowed(p)]
             self.magazine.set_accent(self.current_channel.accent)
             self.magazine.populate(programs, now)
             self.guide_title.setText(f"{self.current_channel.name.upper()}  \u2022  GUIDE")
             cur = self.magazine.refresh_now(now)
             if cur and self.day_index == self._today_index():
-                QTimer.singleShot(60, lambda: self.magazine.scroll_to(cur))
+                token = self.session_token
+                QTimer.singleShot(
+                    60, lambda: self.magazine.scroll_to(cur)
+                    if self.session_token == token and cur in self.magazine._rows else None)
         else:
             bounds = repo.schedule_bounds(self.conn)
             if not bounds:
                 return
-            by_ch = {ch.id: repo.programs_for(self.conn, ch.id, bounds[0], bounds[1])
-                     for ch in self.channels}
-            self.grid.populate(self.channels, by_ch, bounds[0], bounds[1], now)
+            visible = [ch for ch in self.channels if self._channel_visible(ch)]
+            by_ch = {ch.id: [p for p in repo.programs_for(
+                self.conn, ch.id, bounds[0], bounds[1]) if self._program_allowed(p)]
+                     for ch in visible}
+            self.grid.populate(visible, by_ch, bounds[0], bounds[1], now)
             self.guide_title.setText("ALL CHANNELS  \u2022  GRID")
             QTimer.singleShot(60, self.grid.scroll_to_now)
 
@@ -769,11 +1177,13 @@ class MainWindow(QWidget):
         """Keep the previous slug so LAST can flip between two channels."""
         if self.current_channel is not None and self.current_channel.id != ch.id:
             self.prev_channel = self.current_channel
-            set_meta(self.conn, "prev_channel", self.prev_channel.slug)
+            self._set_ui_meta("prev_channel", self.prev_channel.slug)
         self.current_channel = ch
-        set_meta(self.conn, "last_channel", ch.slug)
+        self._set_ui_meta("last_channel", ch.slug)
 
     def _select_channel(self, ch: repo.ChannelInfo) -> None:
+        if not self._valid_session() or not self._channel_visible(ch):
+            return
         self._remember_channel(ch)
         self._check_channel_button(ch.id)
         self._refresh_guide()
@@ -836,46 +1246,14 @@ class MainWindow(QWidget):
         self._tune_number(num)
 
     def _channel_visible(self, ch: repo.ChannelInfo) -> bool:
-        if ch.slug in self._hidden_channels:
-            return False
-        cat = channel_category(ch.slug)
-        if self._cat_filter == "kids" and cat == "adult":
-            return False
-        if self._cat_filter == "adult" and cat == "kid":
-            return False
-        return True
-
-    def _cycle_category(self) -> None:
-        order = ("all", "kids", "adult")
-        self._cat_filter = order[(order.index(self._cat_filter) + 1) % 3]
-        set_meta(self.conn, "cat_filter", self._cat_filter)
-        self.cat_btn.setText("ALL" if self._cat_filter == "all" else self._cat_filter.upper())
-        self._populate_channels()
-        vis = [c for c in self.channels if self._channel_visible(c)]
-        if vis and (self.current_channel is None
-                    or not self._channel_visible(self.current_channel)):
-            self._select_channel(vis[0])
-
-    def _toggle_hide_current(self) -> None:
-        if not self.current_channel:
-            return
-        slug = self.current_channel.slug
-        if slug in self._hidden_channels:
-            self._hidden_channels.remove(slug)
-        else:
-            self._hidden_channels.add(slug)
-        set_meta(self.conn, "hidden_channels", ",".join(sorted(self._hidden_channels)))
-        self._populate_channels()
-        vis = [c for c in self.channels if self._channel_visible(c)]
-        if vis and not self._channel_visible(self.current_channel):
-            self._select_channel(vis[0])
+        return bool(self.profile and accounts.channel_allowed(self.conn, self.profile, ch.slug))
 
     def _last_channel(self) -> None:
         """Flip to the previous channel; pressing again flips back."""
         if self._binge_mode or not self.prev_channel:
             return
         prev = next((c for c in self.channels if c.id == self.prev_channel.id), None)
-        if prev is None:
+        if prev is None or not self._channel_visible(prev):
             self.prev_channel = None
             return
         self.player.flash_osd("LAST  " + prev.name)
@@ -888,7 +1266,11 @@ class MainWindow(QWidget):
         pool = [c for c in self.channels
                 if self._channel_visible(c)
                 and (not self.current_channel or c.id != self.current_channel.id)]
-        pick = random.choice(pool or self.channels)
+        if not pool:
+            pool = [c for c in self.channels if self._channel_visible(c)]
+        if not pool:
+            return
+        pick = random.choice(pool)
         self.player.flash_osd("\U0001f3b2 Surprise")
         self._select_channel(pick)
 
@@ -918,7 +1300,7 @@ class MainWindow(QWidget):
         now = datetime.now().timestamp()
         if bounds[1] - now < 86400:   # less than a day of programming left
             _log.info("schedule within a day of running out - auto-extending")
-            self._run_task(task_schedule, "Extending schedule")
+            self._run_task(task_schedule, "Extending schedule", automatic=True)
 
     def _select_day(self, idx: int) -> None:
         self.day_index = idx
@@ -926,15 +1308,17 @@ class MainWindow(QWidget):
 
     def _set_view(self, idx: int) -> None:
         self.guide_stack.setCurrentIndex(idx)
-        set_meta(self.conn, "last_view", str(idx))
+        self._set_ui_meta("last_view", str(idx))
         self._refresh_guide()
 
     # ====================================================================
     # Playback
     # ====================================================================
     def _on_program_clicked(self, program_id: int) -> None:
+        if not self._valid_session():
+            return
         prog = repo.get_program(self.conn, program_id)
-        if not prog:
+        if not prog or not self._program_allowed(prog):
             return
         ch = next((c for c in self.channels if c.id == prog.channel_id), None)
         if ch:
@@ -947,11 +1331,11 @@ class MainWindow(QWidget):
         self._play(prog, live=live)
 
     def _enter_timeshift(self) -> None:
-        if not self._binge_mode:
+        if self.profile and not self._binge_mode:
             self._timeshift = True
 
     def go_live(self) -> None:
-        if not self.current_channel:
+        if not self._valid_session() or not self.current_channel:
             return
         self._timeshift = False
         now = datetime.now().timestamp()
@@ -966,23 +1350,69 @@ class MainWindow(QWidget):
         self._play(self.current_program, live=False)
 
     def _play(self, prog: repo.Program, live: bool) -> None:
+        if not self._valid_session() or not self._program_allowed(prog):
+            return
         # Skip programs whose file is missing, partial, or failed probe.
         if prog and (not prog.playable or not prog.path):
             prog = repo.next_playable(self.conn, prog.channel_id, prog.end_ts)
         if not prog or not prog.path:
             self.player.show_error("Nothing playable on this channel right now")
             return
+        if not self._program_allowed(prog):
+            return
         start_sec = 0.0
         if live:
             now = datetime.now().timestamp()
             start_sec = max(0.0, now - prog.start_ts)
         self.current_program = prog
-        self.player.video.play(prog.path, start_sec)
         ch = next((c for c in self.channels if c.id == prog.channel_id), None)
+        key = repo.episode_key(prog.episode_id) if prog.episode_id else (
+            repo.film_key(prog.title_id) if prog.title_id else None)
+        self._begin_playback(key, prog.display_title, prog.subtitle, ch.slug if ch else None)
+        self.player.video.play(prog.path, start_sec)
         self.player.set_now_playing(ch.name if ch else "", prog.display_title, prog.subtitle)
         nxt = repo.next_playable(self.conn, prog.channel_id, prog.end_ts)
-        self.player.set_next(f"{nxt.display_title}" if nxt else "")
+        self.player.set_next(nxt.display_title if nxt and self._program_allowed(nxt) else "")
         self._show_details(prog)
+
+    def _begin_playback(self, key, title, subtitle, channel_slug) -> None:
+        self.player.prepare_playback()
+        self._playback = {
+            "key": key, "title": title, "subtitle": subtitle,
+            "channel_slug": channel_slug, "playback_id": uuid.uuid4().hex,
+        }
+
+    def _record_progress(self) -> None:
+        if not self._playback or not self._valid_session():
+            return
+        info = self._playback
+        key = info["key"]
+        permitted = (self._program_allowed(self.current_program) if self.current_program
+                     else bool(key and self._key_allowed(key)))
+        if not permitted:
+            self._playback = None
+            self.player.clear_private_state()
+            return
+        if not key:
+            return
+        progress = self.player.playback_progress()
+        if not progress:
+            return
+        position, duration = progress
+        if position <= 0 or duration <= 0:
+            return
+        # Metadata is resolved from the local server database at play time, never
+        # supplied by editable UI text or an external client.
+        try:
+            accounts.record_history(
+                self.conn, self.account_id, key, title=info["title"],
+                subtitle=info["subtitle"], channel_slug=info["channel_slug"],
+                position=position, duration=duration, event="client_progress",
+                playback_id=info["playback_id"])
+            self.conn.commit()
+        except accounts.AccountError:
+            if self._valid_session():
+                _log.warning("Invalid Qt playback progress discarded")
 
     def _show_details(self, prog: repo.Program) -> None:
         """Push synopsis + cast into the status line / OSD when available."""
@@ -1001,6 +1431,8 @@ class MainWindow(QWidget):
             self.status_lbl.setText("  ·  ".join(bits))
 
     def _on_play_error(self, reason: str) -> None:
+        if not self.profile or not self._playback:
+            return
         self.player.show_error(f"{reason} \u2014 skipping")
         self.status_lbl.setText(reason)
         if self._binge_mode:
@@ -1015,6 +1447,8 @@ class MainWindow(QWidget):
                 self._play(nxt, live=False)
 
     def _on_end_reached(self) -> None:
+        if not self.profile or not self._playback or not self.player._loaded:
+            return
         if self._binge_mode:
             self._binge_advance(1)
             return
@@ -1070,6 +1504,9 @@ class MainWindow(QWidget):
             self.showNormal()
 
     def keyPressEvent(self, event):  # noqa: ANN001
+        if not self.profile:
+            super().keyPressEvent(event)
+            return
         key = event.key()
         if key == Qt.Key.Key_Escape and self.isFullScreen():
             self._toggle_fullscreen()
@@ -1122,6 +1559,16 @@ class MainWindow(QWidget):
         self.clock.setText(now.strftime("%a %d %b   %H:%M:%S"))
         self._tick_count += 1
         now_ts = now.timestamp()
+        if not self.profile:
+            return
+        if self._tick_count % 5 == 0:
+            if not self._valid_session():
+                return
+            self._record_progress()
+            permitted = [ch for ch in repo.list_channels(self.conn)
+                         if self._channel_visible(ch)]
+            if [ch.id for ch in permitted] != [ch.id for ch in self.channels]:
+                self.reload()
         # Keep the live ON-AIR markers moving without a click every few seconds.
         if self._tick_count % 5 == 0:
             if self.guide_stack.currentIndex() == 0:
@@ -1150,13 +1597,22 @@ class MainWindow(QWidget):
         self._run_task(task_schedule, "Rebuild schedule")
 
     def _open_settings(self) -> None:
-        dlg = SettingsDialog(self.cfg, self)
-        if dlg.exec():
-            self.status_lbl.setText("Settings saved")
-            self.player.apply_skin(self.cfg.ui.crt, self.cfg.ui.bw)
-            self._apply_layout(force=True)
+        if not self._can_manage():
+            return
+        dlg = AccountSettingsDialog(self.cfg, self)
+        self._settings_dialog = dlg
+        try:
+            if dlg.exec() and self._can_manage():
+                self.status_lbl.setText("Settings saved")
+                self.player.apply_skin(self.cfg.ui.crt, self.cfg.ui.bw)
+                self._apply_layout(force=True)
+        finally:
+            self._settings_dialog = None
+            dlg.deleteLater()
 
     def _toggle_stream(self) -> None:
+        if not self._can_manage():
+            return
         from PySide6.QtWidgets import QMessageBox
 
         from ..stream import StreamServer
@@ -1185,13 +1641,21 @@ class MainWindow(QWidget):
             f"Open this address from any device on your network:\n\n{url}\n\n"
             "Pick a channel and you'll join whatever is airing right now.")
 
-    def _run_task(self, task, label: str) -> None:
+    def _run_task(self, task, label: str, *, automatic: bool = False) -> None:
+        if automatic:
+            # Only due schedule maintenance may bypass the adult-only manual UI.
+            if (task is not task_schedule or not self._valid_session()
+                    or self._stack.currentIndex() != 0):
+                return
+            bounds = repo.schedule_bounds(self.conn)
+            if not bounds or bounds[1] - datetime.now().timestamp() >= 86400:
+                return
+        elif not self._can_manage():
+            return
         if self.worker and self.worker.isRunning():
             return
-        for b in (getattr(self, "setup_btn", None), self.rebuild_btn,
-                  self.refresh_btn, self.blurb_btn, self.addnew_btn):
-            if b is not None:
-                b.setEnabled(False)
+        for button in self._management_task_buttons():
+            button.setEnabled(False)
         self.setup_bar.show()
         self.setup_status.setText(f"{label}...")
         self.status_lbl.setText(f"{label}...")
@@ -1202,12 +1666,12 @@ class MainWindow(QWidget):
         self.worker.start()
 
     def _enable_task_buttons(self) -> None:
-        for b in (getattr(self, "setup_btn", None), self.rebuild_btn,
-                  self.refresh_btn, self.blurb_btn, self.addnew_btn):
-            if b is not None:
-                b.setEnabled(True)
+        self._update_management_controls()
 
     def _on_progress(self, msg: str, cur: int, total: int) -> None:
+        # A task started by an adult may finish after a viewer switch.
+        if not self.profile or profile_value(self.profile, "role") != "adult":
+            return
         self.setup_status.setText(msg)
         pct = f" {int(cur/total*100)}%" if total else ""
         self.status_lbl.setText(f"{msg[:40]}{pct}")
@@ -1218,22 +1682,35 @@ class MainWindow(QWidget):
             self.setup_bar.setRange(0, 0)
 
     def _on_task_done(self, msg: str) -> None:
-        self.setup_status.setText(msg)
-        self.status_lbl.setText(msg)
+        adult = self.profile and profile_value(self.profile, "role") == "adult"
+        notice = msg if adult else "Schedule updated" if self.profile else ""
+        self.setup_status.setText(notice)
+        self.status_lbl.setText(notice)
         self.setup_bar.hide()
         self._enable_task_buttons()
         self.reload()
 
     def _on_task_failed(self, msg: str) -> None:
         _log.error("task failed:\n%s", msg)
-        self.setup_status.setText(msg.splitlines()[0])
-        self.status_lbl.setText("Error \u2014 see console")
         self.setup_bar.hide()
         self._enable_task_buttons()
+        if not self.profile or profile_value(self.profile, "role") != "adult":
+            notice = "Schedule update failed" if self.profile else ""
+            self.status_lbl.setText(notice)
+            self.setup_status.setText(notice)
+            return
+        self.setup_status.setText(msg.splitlines()[0])
+        self.status_lbl.setText("Error \u2014 see console")
         from PySide6.QtWidgets import QMessageBox
         QMessageBox.warning(self, "Task failed", msg.splitlines()[0])
 
     def closeEvent(self, event):  # noqa: ANN001
+        self._closing = True
+        self._record_progress()
+        if self.session_token:
+            accounts.logout(self.conn, self.session_token)
+            self.conn.commit()
+        self.session_token = self.profile = None
         if self._stream_server is not None:
             try:
                 self._stream_server.stop()

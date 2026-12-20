@@ -17,8 +17,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import theme
 from ..player.mpvwidget import MpvWidget
+from . import theme
 from .widgets import fmt_duration
 
 
@@ -85,6 +85,9 @@ class PlayerPanel(QFrame):
         self.setObjectName("panel")
         self._duration = 0.0
         self._seeking = False
+        self._position = 0.0
+        self._loaded = False
+        self._paused = True
 
         root = QVBoxLayout(self)
         root.setContentsMargins(10, 10, 10, 10)
@@ -203,6 +206,7 @@ class PlayerPanel(QFrame):
         self.video.positionChanged.connect(self._on_position)
         self.video.durationChanged.connect(self._on_duration)
         self.video.pausedChanged.connect(self._on_paused)
+        self.video.fileLoaded.connect(self._on_loaded)
         self.video.pausedChanged.connect(
             lambda paused: self.timeshifted.emit() if paused else None)
 
@@ -214,6 +218,49 @@ class PlayerPanel(QFrame):
         return b
 
     # -- info ---------------------------------------------------------------
+    def clear_private_state(self) -> None:
+        """Stop, unload even pending GL playback, and erase the previous viewer."""
+        self._loaded = False
+        self._paused = True
+        # MpvWidget.stop() alone does not clear a pre-initializeGL play request.
+        self.video._pending = None
+        self.video.stop()
+        self.video.update()
+        self._duration = self._position = 0.0
+        self._seeking = False
+        self.slider.setValue(0)
+        self.cur_time.setText("0:00")
+        self.tot_time.setText("0:00")
+        self.play_btn.setText("▶")
+        self.set_now_playing("No channel", "Nothing playing", "")
+        self.set_next("")
+        self._osd_timer.stop()
+        self.osd.clear()
+        self.osd.hide()
+        self.static_overlay._timer.stop()
+        self.static_overlay.hide()
+
+    def prepare_playback(self) -> None:
+        """Invalidate the prior file's telemetry before issuing a new load."""
+        self._loaded = False
+        self._position = self._duration = 0.0
+
+    def _on_loaded(self) -> None:
+        self._loaded = True
+        self._paused = self.video.is_paused()
+
+    def playback_progress(self) -> tuple[float, float] | None:
+        """Only report an actually loaded, running file, never paused/pending."""
+        if not self._loaded or self._paused or self.video.is_paused():
+            return None
+        try:
+            mpv = self.video._mpv
+            if mpv.idle_active or mpv.eof_reached:
+                return None
+        except (AttributeError, RuntimeError):
+            return None
+        return self._position, self._duration
+
     def set_now_playing(self, channel: str, title: str, subtitle: str) -> None:
         self.channel_lbl.setText(f"\u25c9 {channel}")
         self.now_lbl.setStyleSheet(
@@ -362,6 +409,7 @@ class PlayerPanel(QFrame):
         self._seeking = False
 
     def _on_position(self, pos: float) -> None:
+        self._position = pos
         self.cur_time.setText(fmt_duration(pos))
         if self._duration > 0 and not self._seeking:
             self.slider.setValue(int(pos / self._duration * 1000))
@@ -371,4 +419,5 @@ class PlayerPanel(QFrame):
         self.tot_time.setText(fmt_duration(dur))
 
     def _on_paused(self, paused: bool) -> None:
+        self._paused = paused
         self.play_btn.setText("\u25b6" if paused else "\u23f8")

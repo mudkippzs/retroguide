@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 
 from .tokens import TOKENS_CSS
+from .accounts_ui import ACCOUNTS_CSS, ACCOUNT_CHROME, ACCOUNT_DIALOG
 
 _PAGE = r"""<!doctype html>
 <html lang=en>
@@ -19,6 +20,7 @@ _PAGE = r"""<!doctype html>
 <title>RetroGuide</title>
 <style>
 __TOKENS__
+__ACCOUNTS_CSS__
 *{box-sizing:border-box}
 html,body{height:100%}
 body{
@@ -276,11 +278,10 @@ body.side-closed .sidetab{display:block}
       <button id=crt class=tg-btn title="CRT scanlines">CRT</button>
       <button id=pip class=tg-btn title="Picture in picture">PiP</button>
       <button id=last class=tg-btn title="Last channel: flip between this channel and the previous one (L)">LAST</button>
-      <button id=audioout class=tg-btn title="Audio output: pick speakers or headphones when the browser allows it">OUT</button>
+      <select id=audioout class=audio-output aria-label="Audio output" title="Choose speakers or headphones for playback"><option value="">System audio</option></select>
       <button id=airplay class=tg-btn title="AirPlay: send playback to an Apple TV or speaker">AIR</button>
       <button id=startover class=tg-btn title="Watch this program from the beginning and leave the live clock">START</button>
-      <button id=catfilter class=tg-btn title="Channel categories: all, kids (hides adult-only), or adult (hides kid channels)">ALL</button>
-      <button id=usermode class=tg-btn title="User mode: hide or show channels for this browser only. The shared schedule does not change.">ME</button>
+      __ACCOUNT_CHROME__
     </div>
     <div class=clock id=clock>--:--:--</div>
   </header>
@@ -328,7 +329,9 @@ body.side-closed .sidetab{display:block}
 </div>
 <button class=sidetab id=sidetab title="Show side panels">PANELS</button>
 <div class=toast id=toast></div>
+__ACCOUNT_DIALOG__
 <script src="/static/hls.min.js"></script>
+<script src="/static/accounts.js"></script>
 <script>
 const INITIAL = __INITIAL__;
 const $ = s => document.querySelector(s);
@@ -445,43 +448,8 @@ $('#sidetab').onclick = () => {
 applySide();
 
 /* ---- audio output (feature-detect; never branch on browser name) ---- */
-const audioBtn = $('#audioout');
 const airBtn = $('#airplay');
-const canSink = typeof HTMLMediaElement !== 'undefined'
-  && typeof HTMLMediaElement.prototype.setSinkId === 'function';
-const canPickOut = !!(navigator.mediaDevices
-  && typeof navigator.mediaDevices.selectAudioOutput === 'function');
 const canAirPlay = typeof v.webkitShowPlaybackTargetPicker === 'function';
-if (audioBtn) {
-  if (!canSink && !canPickOut) audioBtn.style.display = 'none';
-  audioBtn.onclick = async () => {
-    try {
-      let deviceId = localStorage.retro_sink || '';
-      if (canPickOut) {
-        const picked = await navigator.mediaDevices.selectAudioOutput();
-        deviceId = picked.deviceId;
-      } else if (canSink) {
-        const devices = (await navigator.mediaDevices.enumerateDevices())
-          .filter(d => d.kind === 'audiooutput');
-        if (!devices.length) {
-          toast('No audio outputs listed. Open this menu again after the browser reveals device names.');
-          return;
-        }
-        const labels = devices.map((d,i) => (d.label || ('Output '+(i+1))) + ' ['+d.deviceId.slice(0,6)+']');
-        const choice = prompt('Audio output:\\n' + labels.map((l,i)=> (i+1)+'. '+l).join('\\n')
-          + '\\n\\nEnter a number. Names stay hidden until the browser grants device access.');
-        const idx = parseInt(choice, 10) - 1;
-        if (!(idx >= 0 && idx < devices.length)) return;
-        deviceId = devices[idx].deviceId;
-      }
-      if (deviceId && v.setSinkId) {
-        await v.setSinkId(deviceId);
-        localStorage.retro_sink = deviceId;
-        toast('Audio output changed');
-      }
-    } catch (e) { toast('Audio output unavailable'); }
-  };
-}
 if (airBtn) {
   if (!canAirPlay) airBtn.style.display = 'none';
   airBtn.onclick = () => {
@@ -491,7 +459,7 @@ if (airBtn) {
 }
 async function applySink(){
   const id = localStorage.retro_sink;
-  if (id && canSink) { try { await v.setSinkId(id); } catch (e) {} }
+  if (id && typeof v.setSinkId === 'function') { try { await v.setSinkId(id); } catch (e) {} }
 }
 
 /* ---- picture-in-picture ---- */
@@ -513,23 +481,9 @@ function flashStatic(){
 }
 let CH = [];            // channels from /api/now
 let cur = null;         // current slug
-let prevSlug = localStorage.retro_prev_ch || null;
-let catFilter = localStorage.retro_cat || 'all';
-let hiddenCh = {};
-try { hiddenCh = JSON.parse(localStorage.retro_hidden_ch || '{}') || {}; } catch (e) { hiddenCh = {}; }
-function channelVisible(c){
-  if(!c) return false;
-  if(hiddenCh[c.slug]) return false;
-  const cat = c.category || 'general';
-  if(catFilter === 'kids' && cat === 'adult') return false;
-  if(catFilter === 'adult' && cat === 'kid') return false;
-  return true;
-}
-function visibleChannels(){ return CH.filter(channelVisible); }
-function applyCatFilter(){
-  const btn = $('#catfilter');
-  if(btn) btn.textContent = catFilter === 'kids' ? 'KIDS' : (catFilter === 'adult' ? 'ADULT' : 'ALL');
-}
+let prevSlug = null;
+// The authenticated server supplies the allowed channels; never filter by browser identity.
+function visibleChannels(){ return CH; }
 let skew = 0;           // server_now - client_now (seconds)
 let guideCache = null;  // {slug, programs}
 
@@ -556,7 +510,44 @@ let streamLoadWall = 0;   // wall-clock when the current stream's t=0 began
 let timeshift = false;    // true after pause / seek / start-over
 let shiftBusy = false;
 let hlsPlayer = null;
+let playbackId = null, playbackProgram = null, shiftProgram = null;
+// One generation owns the request, metadata callback and seek polling for a tune.
+// LIVE/new-channel must invalidate all three, not just flip `timeshift` back.
+let mediaGeneration = 0, metadataListener = null, seekTimer = null;
+let mediaReady = false, liveReady = false;
+let seekIntentUntil = 0;
+// HLS also seeks for latency/buffer recovery after `playing`. Only a gesture
+// on the native video controls means the viewer asked to leave the live clock.
+['pointerdown','pointerup','touchstart','touchend','keydown'].forEach(name=>
+  v.addEventListener(name, ()=>{ seekIntentUntil=Date.now()+3000; }, true));
+function currentTransition(generation){
+  return !RetroAccounts.stopped && generation === mediaGeneration;
+}
+function cancelMediaTransition(){
+  ++mediaGeneration;
+  if(metadataListener) v.removeEventListener('loadedmetadata', metadataListener);
+  metadataListener = null;
+  clearTimeout(seekTimer); seekTimer = null;
+  clearTimeout(errTimer); errTimer = null;
+  shiftBusy = false; mediaReady = false; liveReady = false;
+  seekIntentUntil = 0;
+  timeshift = false; shiftProgram = null;
+  return mediaGeneration;
+}
+function onMediaMetadata(generation, callback){
+  const listener = () => {
+    v.removeEventListener('loadedmetadata', listener);
+    if(metadataListener === listener) metadataListener = null;
+    if(!currentTransition(generation)) return;
+    mediaReady = true;
+    callback();
+  };
+  metadataListener = listener;
+  // Subscribe before attaching: native/HLS attachment can produce metadata immediately.
+  v.addEventListener('loadedmetadata', listener);
+}
 function attachMedia(url){
+  if(RetroAccounts.stopped) return;
   if(hlsPlayer){ try { hlsPlayer.destroy(); } catch (e) {} hlsPlayer = null; }
   if(window.Hls && Hls.isSupported() && /\.m3u8(\?|$)/.test(url)){
     hlsPlayer = new Hls();
@@ -586,80 +577,106 @@ function filePosition(){
   const offsetAtLoad = Math.max(0, streamLoadWall - now.start);
   return offsetAtLoad + (v.currentTime || 0);
 }
-function seekWhenReady(target, pauseAfter){
+function seekWhenReady(target, pauseAfter, generation){
   const started = Date.now();
   const tick = () => {
-    if(!timeshift) return;
+    if(!currentTransition(generation) || !timeshift) return;
+    seekTimer = null;
     const ready = v.seekable && v.seekable.length
       && v.seekable.end(v.seekable.length-1) >= Math.max(0, target - 0.25);
     if(target <= 0 || ready || Date.now() - started > 20000){
       if(target > 0) { try { v.currentTime = target; } catch (e) {} }
+      if(!currentTransition(generation)) return;
       if(pauseAfter) v.pause();
       else v.play().catch(()=>{});
       return;
     }
-    setTimeout(tick, 250);
+    seekTimer = setTimeout(tick, 250);
   };
   tick();
 }
 async function enterTimeshift(seekTo, pauseAfter){
+  if(RetroAccounts.stopped || bingeOn || bingePlay) return;
   const now = currentProgram();
   if(!now || !now.id || shiftBusy) return;
+  // Capture the live-file offset before changing the interpretation of currentTime.
+  const target = Math.max(0, seekTo == null ? filePosition() : seekTo);
+  const wasLiveReady = liveReady;
+  const generation = cancelMediaTransition();
   shiftBusy = true;
+  shiftProgram = {...now};
   timeshift = true;
   try{
     const r = await fetch('/api/vod/play', {method:'POST',
       headers:{'Content-Type':'application/json'},
       body: JSON.stringify({program_id: now.id, fresh:true, subs: !!subsOn})});
+    if(!currentTransition(generation)) return;
     if(!r.ok) throw new Error('vod');
     const j = await r.json();
-    const target = Math.max(0, seekTo == null ? filePosition() : seekTo);
+    if(!currentTransition(generation)) return;
+    playbackId = j.playback_id;
+    playbackProgram = now.id;
+    onMediaMetadata(generation, ()=>seekWhenReady(target, !!pauseAfter, generation));
     attachMedia(j.url);
     applySink();
-    v.addEventListener('loadedmetadata', function once(){
-      v.removeEventListener('loadedmetadata', once);
-      seekWhenReady(target, !!pauseAfter);
-    });
     toast(seekTo === 0 ? 'Watching from the beginning' : 'Left the live clock');
   }catch(e){
+    if(!currentTransition(generation)) return;
     timeshift = false;
+    shiftProgram = null; mediaReady = wasLiveReady; liveReady = wasLiveReady;
     toast('Could not leave the live clock');
-  }finally{ shiftBusy = false; }
+  }finally{ if(currentTransition(generation)) shiftBusy = false; }
 }
 function loadVideo(slug){
+  if(RetroAccounts.stopped) return;
+  const generation = cancelMediaTransition();
+  bingePlay = null;
+  playbackProgram = (currentProgram() || {}).id;
+  playbackId = RetroAccounts.livePlaybackId(playbackProgram);
   // This load supersedes any pending error-retry; cancel it so we never fire a
   // redundant reload on top of an intentional channel change / transition.
   clearTimeout(errTimer); errTimer = null;
   timeshift = false;
+  shiftProgram = null;
   streamLoadWall = liveNow();
   const path = USE_HLS ? '/index.m3u8' : '/live.mp4';
-  attachMedia('/c/'+slug+path+'?t='+Date.now()+(subsOn?'&subs=1':''));
+  onMediaMetadata(generation, ()=>{});
+  attachMedia(RetroAccounts.mediaUrl('/c/'+slug+path+'?t='+Date.now()+(subsOn?'&subs=1':'')));
   applySink(); v.play().catch(()=>{});
 }
 v.addEventListener('ended', ()=>{
+  if(RetroAccounts.stopped || shiftBusy || !mediaReady) return;
   if(bingePlay){ bingeEnded(); return; }
   if(cur) loadVideo(cur);  // timeshift or live: catch up to whatever is airing now
   refreshNow();
 });
 v.addEventListener('pause', ()=>{
-  if(!timeshift && !shiftBusy && !v.ended && v.currentTime > 0) enterTimeshift(filePosition(), true);
+  if(liveReady && v.paused && !timeshift && !shiftBusy && !v.ended && v.currentTime > 0) enterTimeshift(filePosition(), true);
 });
 v.addEventListener('seeking', ()=>{
-  if(!timeshift && v.currentTime > 0) enterTimeshift(filePosition());
+  if(liveReady && !timeshift && !shiftBusy && v.currentTime > 0 && Date.now() <= seekIntentUntil){
+    seekIntentUntil=0;
+    enterTimeshift(filePosition());
+  }
 });
 $('#golive').onclick = () => { if(cur) loadVideo(cur); toast('Live'); };
 $('#startover').onclick = () => enterTimeshift(0);
-v.addEventListener('playing',  ()=>{ errDelay=2500; });  // healthy: reset backoff
+v.addEventListener('playing',  ()=>{
+  errDelay=2500;
+  // Initial decoder/HLS seeks and load()-generated pauses are not viewer actions.
+  if(mediaReady && !timeshift && !shiftBusy && !RetroAccounts.stopped) liveReady=true;
+});  // healthy: reset backoff
 v.addEventListener('canplay',  ()=>{ errDelay=2500; });
 v.addEventListener('error', ()=>{
-  if(!cur) return;
+  if(RetroAccounts.stopped || !cur) return;
   // Switching channels / reloading aborts the in-flight fetch, which browsers
   // report as MEDIA_ERR_ABORTED (1). That's us, not a failure -- don't back off
   // or schedule a redundant reload (that caused the 5-10s switch stalls).
   if(v.error && v.error.code === 1) return;
   if(timeshift) return;  // a timeshift seek can error until the VOD window catches up
   clearTimeout(errTimer);
-  errTimer = setTimeout(()=>{ if(cur) loadVideo(cur); }, errDelay);
+  const generation = mediaGeneration;
+  errTimer = setTimeout(()=>{ if(currentTransition(generation) && cur) loadVideo(cur); }, errDelay);
   errDelay = Math.min(ERR_MAX, errDelay*2);  // back off so a stuck client can't storm the host
 });
 
@@ -684,9 +701,10 @@ function resyncCheck(){
 
 function selectChannel(slug, {play=true}={}){
   if(!slug) return;
+  if(!play) cancelMediaTransition();
   if(cur && slug!==cur){
     prevSlug = cur;
-    localStorage.retro_prev_ch = prevSlug;
+    RetroAccounts.storage.set(RetroAccounts.storageKey('prev_ch'), prevSlug);
   }
   if(play && slug!==cur) flashStatic();
   timeshift = false;
@@ -709,35 +727,12 @@ function lastChannel(){
   selectChannel(prevSlug);
 }
 $('#last').onclick = lastChannel;
-applyCatFilter();
-$('#catfilter').onclick = () => {
-  catFilter = catFilter === 'all' ? 'kids' : (catFilter === 'kids' ? 'adult' : 'all');
-  localStorage.retro_cat = catFilter;
-  applyCatFilter();
-  renderChannels();
-  const vis = visibleChannels();
-  if(vis.length && !vis.find(c=>c.slug===cur)) selectChannel(vis[0].slug);
-  toast(catFilter === 'kids' ? 'Kids: adult-only channels hidden'
-        : (catFilter === 'adult' ? 'Adult: kid channels hidden' : 'All channels'));
-};
-$('#usermode').onclick = () => {
-  const lines = CH.map((c,i)=> (i+1)+'. '+(hiddenCh[c.slug]?'[hidden] ':'')+c.name);
-  const choice = prompt('User mode — hide or show a channel for this browser only.\\nThe shared schedule does not change.\\n\\n'+lines.join('\\n')+'\\n\\nEnter a number to toggle.');
-  const idx = parseInt(choice, 10) - 1;
-  if(!(idx >= 0 && idx < CH.length)) return;
-  const slug = CH[idx].slug;
-  if(hiddenCh[slug]) delete hiddenCh[slug]; else hiddenCh[slug] = 1;
-  localStorage.retro_hidden_ch = JSON.stringify(hiddenCh);
-  renderChannels();
-  const vis = visibleChannels();
-  if(vis.length && !vis.find(c=>c.slug===cur)) selectChannel(vis[0].slug);
-};
 
 /* ---- channel rail ---- */
 function renderChannels(){
   const box = $('#chanlist');
   const vis = visibleChannels();
-  const stamp = CH.length + ':' + catFilter + ':' + JSON.stringify(hiddenCh);
+  const stamp = CH.map(c=>c.slug).join(':');
   if(!box.children.length || box.dataset.count!=stamp){
     box.innerHTML=''; box.dataset.count=stamp;
     vis.forEach((c)=>{
@@ -965,7 +960,7 @@ function setBinge(on){
   $('#bingepanel').style.display = bingeOn ? '' : 'none';
   $('#chpanel').style.display = bingeOn ? 'none' : '';
   $('#guidepanel').style.display = bingeOn ? 'none' : '';
-  if(bingeOn){ v.pause(); loadBinge(); }
+  if(bingeOn){ cancelMediaTransition(); v.pause(); loadBinge(); }
   else if(cur){ bingePlay = null; loadVideo(cur); }
 }
 $('#binge').onclick = () => setBinge(!bingeOn);
@@ -1044,26 +1039,31 @@ async function queueAdd(body){
   catch(e){ toast('Could not add'); }
 }
 async function playBinge(body, queueMode){
+  if(RetroAccounts.stopped) return;
+  const generation = cancelMediaTransition();
   try{
     const j = await api('/api/vod/play', body);
+    if(!currentTransition(generation)) return;
+    playbackId = j.playback_id;
     bingePlay = j; bingePlay.queueMode = !!queueMode;
     timeshift = true;
-    attachMedia(j.url);
     const resume = (!body.fresh && j.position && j.position>30) ? j.position : 0;
-    v.addEventListener('loadedmetadata', function once(){
-      v.removeEventListener('loadedmetadata', once);
+    onMediaMetadata(generation, ()=>{
       if(resume) v.currentTime = resume;
-      v.play().catch(()=>{});
+      if(currentTransition(generation)) v.play().catch(()=>{});
     });
+    attachMedia(j.url);
     toast(j.title);
-  }catch(e){ toast(e.status===503 ? 'Server busy' : 'Could not play that'); }
+  }catch(e){ if(currentTransition(generation)) toast(e.status===503 ? 'Server busy' : 'Could not play that'); }
 }
 async function bingeEnded(){
+  const generation = mediaGeneration;
   if(bingePlay && bingePlay.key){
-    api('/api/watch', {key: bingePlay.key.split('+')[0], position: v.duration||0, duration: v.duration||0}).catch(()=>{});
+    api('/api/watch', {key: bingePlay.key.split('+')[0], position: v.duration||0, duration: v.duration||0, playback_id: playbackId}).catch(()=>{});
   }
   if(bingePlay && bingePlay.queueMode){
     const j = await api('/api/queue/next', {played: playedIdx, random: qRandom, repeat: qRepeat});
+    if(!currentTransition(generation)) return;
     if(j.index===null || !j.item){ toast('Queue finished'); bingePlay=null; return; }
     playedIdx.push(j.index);
     const key = j.item.key;
@@ -1130,12 +1130,37 @@ async function renderQueue(box){
   });
 }
 
+// These reports describe client playback, not proof a person watched.
+function postProgress(){
+  if(RetroAccounts.stopped || !RetroAccounts.isPlaying(v) || v.paused || v.ended || v.seeking || v.readyState<3) return;
+  if(bingePlay && bingePlay.key){
+    api('/api/watch', {key:bingePlay.key.split('+')[0], position:v.currentTime||0,
+      duration:Number.isFinite(v.duration)?v.duration:(bingePlay.duration||0), playback_id:playbackId}).catch(()=>{});
+    return;
+  }
+  const now=timeshift && shiftProgram ? shiftProgram : currentProgram();
+  if(!cur || !now) return;
+  if(playbackProgram!==now.id){ playbackProgram=now.id; playbackId=RetroAccounts.livePlaybackId(now.id); }
+  api('/api/viewing', {channel_slug:cur, program_id:now.id, position:filePosition(),
+    duration:Math.max(0,now.end-now.start), playback_id:playbackId}).catch(()=>{});
+}
+RetroAccounts.registerStop(()=>{
+  clearTimeout(errTimer); clearTimeout(numTimer);
+  cancelMediaTransition();
+  if(hlsPlayer){ hlsPlayer.destroy(); hlsPlayer=null; }
+  timeshift=false; shiftProgram=null; cur=null; prevSlug=null; bingePlay=null; CAT=null; CH=[];
+  guideCache=null; gridCache=null; playedIdx=[];
+});
 (async function init(){
+  if(!await RetroAccounts.ready || RetroAccounts.stopped) return;
+  prevSlug=RetroAccounts.storage.get(RetroAccounts.storageKey('prev_ch'));
   await refreshNow();
+  if(RetroAccounts.stopped) return;
   selectChannel(cur, {play:true});
   applyView();
   clock(); setInterval(clock,1000);
   setInterval(refreshNow,15000);
+  setInterval(postProgress,15000);
   requestAnimationFrame(animate);
 })();
 </script>
@@ -1147,6 +1172,9 @@ def render_app(initial_slug: str | None, era: str = "90s",
                crt: bool = True, bw: bool = False, hls: bool = True) -> str:
     return (_PAGE
             .replace("__TOKENS__", TOKENS_CSS)
+            .replace("__ACCOUNTS_CSS__", ACCOUNTS_CSS)
+            .replace("__ACCOUNT_CHROME__", ACCOUNT_CHROME)
+            .replace("__ACCOUNT_DIALOG__", ACCOUNT_DIALOG)
             .replace("__INITIAL__", json.dumps(initial_slug))
             .replace("__ERA__", era)
             .replace("__CRT__", "on" if crt else "off")

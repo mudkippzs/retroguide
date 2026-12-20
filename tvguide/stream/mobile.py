@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 
 from .tokens import TOKENS_CSS
+from .accounts_ui import ACCOUNTS_CSS, ACCOUNT_CHROME, ACCOUNT_DIALOG
 
 _PAGE = r"""<!doctype html>
 <html lang=en>
@@ -29,6 +30,7 @@ _PAGE = r"""<!doctype html>
 <title>RetroGuide</title>
 <style>
 __TOKENS__
+__ACCOUNTS_CSS__
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body{height:100%}
 body{
@@ -240,8 +242,8 @@ html[data-bw="on"] .screen video{filter:grayscale(1) contrast(1.08) brightness(1
       </select>
       <button id=crt class=tg title="CRT scanlines">CRT</button>
       <button id=bw class=tg title="Black &amp; white picture">B&amp;W</button>
-      <button id=catfilter class=tg title="Channel categories: all, kids (hides adult-only), or adult (hides kid channels)">ALL</button>
-      <button id=usermode class=tg title="User mode: hide or show channels on this phone only. The shared schedule does not change.">ME</button>
+      __ACCOUNT_CHROME__
+      <select id=audioout class=audio-output aria-label="Audio output" title="Choose speakers or headphones for playback"><option value="">System audio</option></select>
     </div>
     <div class=clock id=clock>--:--</div>
   </header>
@@ -299,6 +301,7 @@ html[data-bw="on"] .screen video{filter:grayscale(1) contrast(1.08) brightness(1
     <video id=pv controls playsinline></video>
     <div class=ptop>
       <button class=pbtn id=pclose title="Close player">✕</button>
+      <button class=pbtn id=paccount title="Current profile, PIN, history and sign out">👤</button>
       <div class=pt><div class=ptt id=ptt></div><div class=pts id=pts></div></div>
       <button class=pbtn id=pcc title="Subtitles" style=display:none>CC</button>
       <button class=pbtn id=par title="Aspect ratio: fit / fill / stretch">AR</button>
@@ -309,8 +312,10 @@ html[data-bw="on"] .screen video{filter:grayscale(1) contrast(1.08) brightness(1
 
 <div class=scrim id=scrim hidden><div class=sheet id=sheet></div></div>
 <div class=toast id=toast></div>
+__ACCOUNT_DIALOG__
 
 <script src="/static/hls.min.js"></script>
+<script src="/static/accounts.js"></script>
 <script>
 const $ = s => document.querySelector(s);
 const lv = $('#lv'), pv = $('#pv');
@@ -395,23 +400,9 @@ $('#tb-guide').onclick = () => showTab('guide');
 $('#tb-binge').onclick = () => showTab('binge');
 
 /* ================= LIVE ================= */
-let CH = [], curSlug = null, prevSlug = localStorage.retro_prev_ch || null, skew = 0;
-let catFilter = localStorage.retro_cat || 'all';
-let hiddenCh = {};
-try { hiddenCh = JSON.parse(localStorage.retro_hidden_ch || '{}') || {}; } catch (e) { hiddenCh = {}; }
-function channelVisible(c){
-  if(!c) return false;
-  if(hiddenCh[c.slug]) return false;
-  const cat = c.category || 'general';
-  if(catFilter === 'kids' && cat === 'adult') return false;
-  if(catFilter === 'adult' && cat === 'kid') return false;
-  return true;
-}
-function visibleChannels(){ return CH.filter(channelVisible); }
-function applyCatFilter(){
-  const btn = $('#catfilter');
-  if(btn) btn.textContent = catFilter === 'kids' ? 'KIDS' : (catFilter === 'adult' ? 'ADULT' : 'ALL');
-}
+let CH = [], curSlug = null, prevSlug = null, skew = 0;
+// Allowed channels are supplied by the session-aware server.
+function visibleChannels(){ return CH; }
 let subsOn = localStorage.retro_subs === 'on';
 function applySubs(){ $('#vb-cc').classList.toggle('on', subsOn); }
 $('#vb-cc').onclick = () => {
@@ -437,7 +428,44 @@ $('#vb-pip').onclick = async () => {
 let errDelay = 2500, errTimer = null;
 let timeshift = false, shiftBusy = false, liveLoadWall = 0;
 let hlsPlayer = null;
+let vodHlsPlayer = null, livePlaybackId = null, livePlaybackProgram = null, vodPlaybackId = null, shiftProgram = null;
+let mediaGeneration = 0, metadataListener = null, seekTimer = null, vodMetadataListener = null;
+let vodRetryTimer = null;
+let mediaReady = false, liveReady = false;
+let seekIntentUntil = 0;
+// Native HLS and hls.js can seek internally even after playback is established.
+// Only a video-control gesture authorizes a seek to detach from the live clock.
+['pointerdown','pointerup','touchstart','touchend','keydown'].forEach(name=>
+  lv.addEventListener(name, ()=>{ seekIntentUntil=Date.now()+3000; }, true));
+function currentTransition(generation){
+  return !RetroAccounts.stopped && generation === mediaGeneration;
+}
+function cancelMediaTransition(){
+  ++mediaGeneration;
+  if(metadataListener) lv.removeEventListener('loadedmetadata', metadataListener);
+  if(vodMetadataListener) pv.removeEventListener('loadedmetadata', vodMetadataListener);
+  metadataListener = null; vodMetadataListener = null;
+  clearTimeout(seekTimer); seekTimer = null;
+  clearTimeout(vodRetryTimer); vodRetryTimer = null;
+  clearTimeout(errTimer); errTimer = null;
+  shiftBusy = false; mediaReady = false; liveReady = false;
+  seekIntentUntil = 0;
+  timeshift = false; shiftProgram = null;
+  return mediaGeneration;
+}
+function onMediaMetadata(generation, callback){
+  const listener = () => {
+    lv.removeEventListener('loadedmetadata', listener);
+    if(metadataListener === listener) metadataListener = null;
+    if(!currentTransition(generation)) return;
+    mediaReady = true;
+    callback();
+  };
+  metadataListener = listener;
+  lv.addEventListener('loadedmetadata', listener);
+}
 function attachMedia(url){
+  if(RetroAccounts.stopped) return;
   if(hlsPlayer){ try { hlsPlayer.destroy(); } catch (e) {} hlsPlayer = null; }
   if(window.Hls && Hls.isSupported() && /\.m3u8(\?|$)/.test(url)){
     hlsPlayer = new Hls();
@@ -460,65 +488,91 @@ function filePosition(){
   const offsetAtLoad = Math.max(0, liveLoadWall - now.start);
   return offsetAtLoad + (lv.currentTime || 0);
 }
-function seekWhenReady(target, pauseAfter){
+function seekWhenReady(target, pauseAfter, generation){
   const started = Date.now();
   const tick = () => {
-    if(!timeshift) return;
+    if(!currentTransition(generation) || !timeshift) return;
+    seekTimer = null;
     const ready = lv.seekable && lv.seekable.length
       && lv.seekable.end(lv.seekable.length-1) >= Math.max(0, target - 0.25);
     if(target <= 0 || ready || Date.now() - started > 20000){
       if(target > 0) { try { lv.currentTime = target; } catch (e) {} }
+      if(!currentTransition(generation)) return;
       if(pauseAfter) lv.pause();
       else lv.play().catch(()=>{});
       return;
     }
-    setTimeout(tick, 250);
+    seekTimer = setTimeout(tick, 250);
   };
   tick();
 }
 async function enterTimeshift(seekTo, pauseAfter){
+  if(RetroAccounts.stopped || cur) return;
   const now = currentProgram();
   if(!now || !now.id || shiftBusy) return;
+  const target = Math.max(0, seekTo == null ? filePosition() : seekTo);
+  const wasLiveReady = liveReady;
+  const generation = cancelMediaTransition();
   shiftBusy = true;
+  shiftProgram = {...now};
   timeshift = true;
   try{
     const j = await api('/api/vod/play', {program_id: now.id, fresh:true, subs: !!subsOn});
-    const target = Math.max(0, seekTo == null ? filePosition() : seekTo);
+    if(!currentTransition(generation)) return;
+    livePlaybackId=j.playback_id;
+    livePlaybackProgram=now.id;
+    onMediaMetadata(generation, ()=>seekWhenReady(target, !!pauseAfter, generation));
     attachMedia(j.url);
-    lv.addEventListener('loadedmetadata', function once(){
-      lv.removeEventListener('loadedmetadata', once);
-      seekWhenReady(target, !!pauseAfter);
-    });
     toast(seekTo === 0 ? 'Watching from the beginning' : 'Left the live clock');
   }catch(e){
+    if(!currentTransition(generation)) return;
     timeshift = false;
+    shiftProgram = null; mediaReady = wasLiveReady; liveReady = wasLiveReady;
     toast('Could not leave the live clock');
-  }finally{ shiftBusy = false; }
+  }finally{ if(currentTransition(generation)) shiftBusy = false; }
 }
 function loadLive(slug){
+  if(RetroAccounts.stopped) return;
+  const generation = cancelMediaTransition();
   clearTimeout(errTimer); errTimer = null;
+  livePlaybackProgram=(currentProgram()||{}).id;
+  livePlaybackId=RetroAccounts.livePlaybackId(livePlaybackProgram);
   timeshift = false;
+  shiftProgram = null;
   liveLoadWall = liveNow();
   const path = LIVE_HLS ? '/index.m3u8' : '/live.mp4';
-  attachMedia('/c/'+slug+path+'?t='+Date.now()+(subsOn?'&subs=1':''));
+  onMediaMetadata(generation, ()=>{});
+  attachMedia(RetroAccounts.mediaUrl('/c/'+slug+path+'?t='+Date.now()+(subsOn?'&subs=1':'')));
   lv.play().catch(()=>{});
 }
-lv.addEventListener('ended', ()=>{ if(curSlug) loadLive(curSlug); refreshNow(); });
+lv.addEventListener('ended', ()=>{
+  if(RetroAccounts.stopped || shiftBusy || !mediaReady) return;
+  if(curSlug) loadLive(curSlug);
+  refreshNow();
+});
 lv.addEventListener('pause', ()=>{
-  if(!timeshift && !shiftBusy && !lv.ended && lv.currentTime > 0) enterTimeshift(filePosition(), true);
+  if(liveReady && lv.paused && !timeshift && !shiftBusy && !lv.ended && lv.currentTime > 0) enterTimeshift(filePosition(), true);
 });
 lv.addEventListener('seeking', ()=>{
-  if(!timeshift && lv.currentTime > 0) enterTimeshift(filePosition());
+  if(liveReady && !timeshift && !shiftBusy && lv.currentTime > 0 && Date.now() <= seekIntentUntil){
+    seekIntentUntil=0;
+    enterTimeshift(filePosition());
+  }
 });
 $('#vb-live').onclick = () => { if(curSlug) loadLive(curSlug); toast('Live'); };
 $('#vb-start').onclick = () => enterTimeshift(0);
-lv.addEventListener('playing', ()=>{ errDelay=2500; });
+lv.addEventListener('playing', ()=>{
+  errDelay=2500;
+  // Decoder/HLS initialization can seek/pause without a viewer touching controls.
+  if(mediaReady && !timeshift && !shiftBusy && !RetroAccounts.stopped) liveReady=true;
+});
 lv.addEventListener('error', ()=>{
-  if(!curSlug) return;
+  if(RetroAccounts.stopped || !curSlug) return;
   if(lv.error && lv.error.code === 1) return;   // our own abort on retune
   if(timeshift) return;
   clearTimeout(errTimer);
-  errTimer = setTimeout(()=>{ if(curSlug) loadLive(curSlug); }, errDelay);
+  const generation = mediaGeneration;
+  errTimer = setTimeout(()=>{ if(currentTransition(generation) && curSlug) loadLive(curSlug); }, errDelay);
   errDelay = Math.min(30000, errDelay*2);
 });
 
@@ -526,7 +580,7 @@ function selectChannel(slug){
   if(!slug) return;
   if(curSlug && slug!==curSlug){
     prevSlug = curSlug;
-    localStorage.retro_prev_ch = prevSlug;
+    RetroAccounts.storage.set(RetroAccounts.storageKey('prev_ch'), prevSlug);
   }
   timeshift = false;
   curSlug = slug;
@@ -547,27 +601,6 @@ function lastChannel(){
   selectChannel(prevSlug);
 }
 $('#vb-last').onclick = lastChannel;
-applyCatFilter();
-$('#catfilter').onclick = () => {
-  catFilter = catFilter === 'all' ? 'kids' : (catFilter === 'kids' ? 'adult' : 'all');
-  localStorage.retro_cat = catFilter;
-  applyCatFilter();
-  renderChannels('#chrail'); renderChannels('#gchrail');
-  const vis = visibleChannels();
-  if(vis.length && !vis.find(c=>c.slug===curSlug)) selectChannel(vis[0].slug);
-};
-$('#usermode').onclick = () => {
-  const lines = CH.map((c,i)=> (i+1)+'. '+(hiddenCh[c.slug]?'[hidden] ':'')+c.name);
-  const choice = prompt('User mode — hide or show a channel on this phone only.\\nThe shared schedule does not change.\\n\\n'+lines.join('\\n')+'\\n\\nEnter a number to toggle.');
-  const idx = parseInt(choice, 10) - 1;
-  if(!(idx >= 0 && idx < CH.length)) return;
-  const slug = CH[idx].slug;
-  if(hiddenCh[slug]) delete hiddenCh[slug]; else hiddenCh[slug] = 1;
-  localStorage.retro_hidden_ch = JSON.stringify(hiddenCh);
-  renderChannels('#chrail'); renderChannels('#gchrail');
-  const vis = visibleChannels();
-  if(vis.length && !vis.find(c=>c.slug===curSlug)) selectChannel(vis[0].slug);
-};
 
 function renderChannels(boxId){
   const box = $(boxId); box.innerHTML='';
@@ -881,28 +914,38 @@ function keyToBody(key){
 }
 
 async function playVOD(body, queueMode){
+  if(RetroAccounts.stopped) return;
+  const generation = cancelMediaTransition();
   try{
     const j = await api('/api/vod/play', body);
-    startPlayer(j, !!queueMode, !!body.fresh);
+    if(!currentTransition(generation)) return;
+    startPlayer(j, !!queueMode, !!body.fresh, generation);
   }catch(e){
+    if(!currentTransition(generation)) return;
     toast(e.status===503 ? 'Server busy — try again in a moment'
                          : 'Could not play that');
   }
 }
 
 async function playQueue(){
+  const generation = mediaGeneration;
   let q;
   try{ q = await api('/api/queue'); }catch(e){ toast('Queue unavailable'); return; }
+  if(!currentTransition(generation)) return;
   if(!q.expanded.length){ toast('Queue is empty'); return; }
   const j = await api('/api/queue/next',
     {played: playedIdx, random: qRandom, repeat: qRepeat});
+  if(!currentTransition(generation)) return;
   if(j.index===null || !j.item){ playedIdx=[]; toast('Queue finished'); return; }
   playedIdx.push(j.index);
   playVOD(keyToBody(j.item.key), true);
 }
 
-function startPlayer(j, queueMode, fresh){
+function startPlayer(j, queueMode, fresh, generation = cancelMediaTransition()){
+  if(!currentTransition(generation)) return;
   cur = j; cur.queueMode = queueMode;
+  vodPlaybackId=j.playback_id;
+  lv.pause();
   $('#ptt').textContent = j.title;
   $('#pts').textContent = j.subtitle || '';
   const ccBtn = $('#pcc');
@@ -912,24 +955,32 @@ function startPlayer(j, queueMode, fresh){
     ccBtn.title = 'Subtitles available (burn-in)'; }
   else { ccBtn.style.display='none'; }
   $('#pwrap').hidden = false;
-  pv.src = j.url;
-  pv.load();
   const resume = (!fresh && j.position && j.position>30) ? j.position : 0;
-  pv.addEventListener('loadedmetadata', function once(){
-    pv.removeEventListener('loadedmetadata', once);
+  const listener = () => {
+    pv.removeEventListener('loadedmetadata', listener);
+    if(vodMetadataListener === listener) vodMetadataListener = null;
+    if(!currentTransition(generation) || cur !== j) return;
     if(resume){ pv.currentTime = resume; toast('Resumed from '+hms(resume)); }
-    pv.play().catch(()=>{});
-  });
+    if(currentTransition(generation)) pv.play().catch(()=>{});
+  };
+  vodMetadataListener = listener;
+  pv.addEventListener('loadedmetadata', listener);
+  if(vodHlsPlayer){ vodHlsPlayer.destroy(); vodHlsPlayer=null; }
+  if(window.Hls && Hls.isSupported() && /\.m3u8(\?|$)/.test(j.url)){
+    vodHlsPlayer=new Hls(); vodHlsPlayer.loadSource(j.url); vodHlsPlayer.attachMedia(pv);
+  }else{ pv.src = j.url; pv.load(); }
   clearInterval(watchTimer); clearInterval(statusTimer);
-  watchTimer = setInterval(postWatch, 10000);
+  watchTimer = setInterval(postWatch, 15000);
   statusTimer = setInterval(pollStatus, 5000);
   pollStatus();
 }
 
-function postWatch(){
-  if(!cur || !pv.duration || pv.paused && pv.currentTime===0) return;
+function postWatch(final=false){
+  if(RetroAccounts.stopped || !cur || !cur.key) return;
+  if(!final && (!RetroAccounts.isPlaying(pv) || pv.paused || pv.ended || pv.seeking || pv.readyState<3)) return;
   api('/api/watch', {key: cur.key.split('+')[0], position: pv.currentTime,
-                     duration: pv.duration || cur.duration}).catch(()=>{});
+    duration: Number.isFinite(pv.duration)?pv.duration:(cur.duration||0),
+    playback_id:vodPlaybackId}).catch(()=>{});
 }
 
 async function pollStatus(){
@@ -943,9 +994,8 @@ async function pollStatus(){
   }catch(e){}
 }
 
-pv.addEventListener('pause', postWatch);
 pv.addEventListener('ended', async ()=>{
-  postWatch();
+  postWatch(true);
   if(!cur) return;
   if(cur.queueMode){
     playQueue();
@@ -957,13 +1007,18 @@ pv.addEventListener('ended', async ()=>{
   }
 });
 pv.addEventListener('error', ()=>{
-  if(!cur) return;
+  if(RetroAccounts.stopped || !cur) return;
   if(pv.error && pv.error.code === 1) return;  // our own abort
   // A dead session (server restart / reaper) respawns from scratch; the
   // stored watch position re-seeks on load.
   const key = cur.key;
+  const generation = mediaGeneration;
   toast('Stream hiccup — restarting');
-  setTimeout(()=>{ if(cur && cur.key===key) playVOD(keyToBody(key.split('+')[0]), cur.queueMode); }, 2500);
+  clearTimeout(vodRetryTimer);
+  vodRetryTimer = setTimeout(()=>{
+    if(currentTransition(generation) && cur && cur.key===key)
+      playVOD(keyToBody(key.split('+')[0]), cur.queueMode);
+  }, 2500);
 });
 
 $('#pcc').onclick = ()=>{
@@ -971,7 +1026,8 @@ $('#pcc').onclick = ()=>{
   if(cur.subs==='bitmap'){
     const body = keyToBody(cur.key.split('+')[0]); body.subs = true;
     api('/api/watch', {key: cur.key.split('+')[0], position: pv.currentTime,
-                       duration: pv.duration || cur.duration}).catch(()=>{});
+      duration: Number.isFinite(pv.duration)?pv.duration:(cur.duration||0),
+      playback_id:vodPlaybackId}).catch(()=>{});
     playVOD(body, cur.queueMode);
     toast('Restarting with subtitles burned in');
   }else{
@@ -979,8 +1035,10 @@ $('#pcc').onclick = ()=>{
   }
 };
 function closePlayer(){
+  cancelMediaTransition();
   postWatch();
   clearInterval(watchTimer); clearInterval(statusTimer);
+  if(vodHlsPlayer){ vodHlsPlayer.destroy(); vodHlsPlayer=null; }
   pv.pause(); pv.removeAttribute('src'); pv.load();
   cur = null;
   $('#pwrap').hidden = true;
@@ -993,11 +1051,31 @@ $('#pclose').onclick = closePlayer;
 function clock(){ const d=new Date(liveNow()*1000);
   $('#clock').textContent=pad(d.getHours())+':'+pad(d.getMinutes()); }
 
+// Client-reported playback progress is not proof someone watched.
+function postLiveProgress(){
+  if(RetroAccounts.stopped || !RetroAccounts.isPlaying(lv) || cur || lv.paused || lv.ended || lv.seeking || lv.readyState<3) return;
+  const now=timeshift && shiftProgram ? shiftProgram : currentProgram();
+  if(!curSlug || !now) return;
+  if(livePlaybackProgram!==now.id){ livePlaybackProgram=now.id; livePlaybackId=RetroAccounts.livePlaybackId(now.id); }
+  api('/api/viewing', {channel_slug:curSlug, program_id:now.id, position:filePosition(),
+    duration:Math.max(0,now.end-now.start), playback_id:livePlaybackId}).catch(()=>{});
+}
+RetroAccounts.registerStop(()=>{
+  clearTimeout(errTimer); clearInterval(watchTimer); clearInterval(statusTimer);
+  cancelMediaTransition();
+  if(hlsPlayer){ hlsPlayer.destroy(); hlsPlayer=null; }
+  if(vodHlsPlayer){ vodHlsPlayer.destroy(); vodHlsPlayer=null; }
+  timeshift=false; shiftProgram=null; curSlug=null; prevSlug=null; cur=null; CAT=null; CH=[]; playedIdx=[];
+});
 (async function init(){
+  if(!await RetroAccounts.ready || RetroAccounts.stopped) return;
+  prevSlug=RetroAccounts.storage.get(RetroAccounts.storageKey('prev_ch'));
   await refreshNow();
+  if(RetroAccounts.stopped) return;
   if(curSlug){ selectChannel(curSlug); }
   clock(); setInterval(clock, 1000);
   setInterval(refreshNow, 15000);
+  setInterval(postLiveProgress, 15000);
   requestAnimationFrame(animate);
 })();
 </script>
@@ -1008,6 +1086,9 @@ function clock(){ const d=new Date(liveNow()*1000);
 def render_mobile(era: str = "90s", crt: bool = True, bw: bool = False) -> str:
     return (_PAGE
             .replace("__TOKENS__", TOKENS_CSS)
+            .replace("__ACCOUNTS_CSS__", ACCOUNTS_CSS)
+            .replace("__ACCOUNT_CHROME__", ACCOUNT_CHROME)
+            .replace("__ACCOUNT_DIALOG__", ACCOUNT_DIALOG)
             .replace("__ERA__", era)
             .replace("__CRT__", "on" if crt else "off")
             .replace("__BW__", "on" if bw else "off"))

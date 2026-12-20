@@ -55,6 +55,11 @@ reruns, no licensing — and it grows on its own as you add to your collection.
 - **LAN + remote streaming** — broadcast your channels to any browser on the
   network (or anywhere, over Tailscale/VPN). HLS for Apple devices, low-latency
   MP4 for everyone else. See [Watch from another device](#watch-from-another-device).
+- **Household profiles** — locally provisioned adult/kid viewers with avatars,
+  PIN sign-in and separate progress, queues and saved lists over the same shared
+  schedule. Kids see only explicitly designated channels and their scheduled
+  media; the server denies other content. Adults can review kids' textual
+  playback history. See [Accounts and kids access](#accounts-and-kids-access).
 - **ROAMER: the phone app** — a mobile-first PWA at `/m` with LIVE, GUIDE and
   BINGE tabs. Full binge parity with the desktop (queue building, shuffle,
   saved lists, theme-random, repeat/random), native iOS playback (seek,
@@ -118,6 +123,9 @@ ollama pull nomic-embed-text
 
 ## Run
 
+First provision a viewer locally using the [account runbook](docs/accounts.md).
+The profile picker cannot create accounts.
+
 ```bash
 ./run.sh
 ```
@@ -134,34 +142,72 @@ On first launch hit **Build my TV** to run the whole pipeline
 ## Watch from another device
 
 Hit **Stream** in the app (or run `./.venv/bin/python -m tvguide.cli serve`) and
-open the printed URL in any browser on your LAN. You join **whatever is airing
-right now**, just like real TV, with an in-page guide and channel switcher.
+open the printed URL in any browser on your LAN. Choose a configured profile
+and sign in with its PIN, then join **whatever is airing right now** on a
+permitted channel, with an in-page guide and channel switcher. There are no
+automatically provisioned accounts; see [Accounts and kids access](#accounts-and-kids-access).
 
 - **Apple devices** (iPhone/iPad/Mac Safari) get native **HLS**.
 - **Everything else** (Chrome/Firefox/Android) gets a lower-latency MP4 stream.
 - **From anywhere:** put [Tailscale](https://tailscale.com) on the host and your
-  device, then open `http://<host-tailscale-ip>:8722/` — your whole library,
-  scheduled like TV, in an airport lounge on the other side of the world.
+  device, then open `http://<host-tailscale-ip>:8722/` — your profile's permitted
+  channels and media, scheduled like TV, from another location.
 
 Streaming is capped (`[stream] max_streams`, default 4 concurrent transcodes) so
 a flaky client can't overrun the host.
+
+## Accounts and kids access
+
+Only the local operator can create or administer profiles through the host CLI.
+There is no web signup or account administration, even for adult viewers.
+Profile selection, first-use PIN setup, own-PIN changes and switching are viewer
+functions, not administrative access.
+
+```bash
+./.venv/bin/python -m tvguide.cli accounts --help
+./.venv/bin/python -m tvguide.cli accounts list
+./.venv/bin/python -m tvguide.cli kids-channels list
+```
+
+No accounts or PINs are seeded automatically. Kids-channel designations also
+start empty and deny access until the operator explicitly audits and designates
+channels. Do not infer safety from a channel's name or category: the shipped
+ToonWorld schedule includes nighttime adult animation. Account support preserves
+that legacy schedule; it does not sanitize programming.
+
+Adults can view all content. Kids cannot discover or fetch other channels, and
+their Binge catalog includes only exact episodes/films scheduled on designated
+channels, not every episode of an allowed series. Everyone still shares the
+same broadcast schedule. Progress, queues and saved lists are profile-specific;
+legacy global data is retained unassigned.
+
+The browser remembers the selected profile and uses a 30-day expiring login
+cookie, not a stored PIN. Switch/log out before handing an adult session to a
+child. Archiving a profile revokes credentials and access while retaining textual
+profile/history attribution, not media copies. Revocation cannot retract media
+already buffered by a device.
+
+See the [account operator runbook](docs/accounts.md) for verified CLI syntax,
+PIN recovery, kids-channel auditing, history review and browser audio-output
+limitations. The [implementation plan](plans/multi-seat-5693.plan.md) records
+the authorization boundaries and integration acceptance checks.
 
 ## Watch from your phone
 
 **ROAMER** is the mobile surface: open `/m` (or just `/` — phones are routed
 there automatically) on the stream server. Three tabs:
 
-- **LIVE** — tune any channel, join mid-broadcast like real TV. On iPhone the
+- **LIVE** — tune any permitted channel, join mid-broadcast like real TV. On iPhone the
   native scrubber pauses/rewinds live TV within `[stream] hls_list_size`
   (450 × 4s segments ≈ **30 minutes** in the shipped config).
 - **GUIDE** — the magazine listing for the channel you're on, auto-scrolled to
   what's on now.
-- **BINGE** — your whole catalog: series → seasons → episodes and films, with
+- **BINGE** — your profile's permitted catalog: series → seasons → episodes and films, with
   search, watched ticks and resume markers. Tap anything to play, or build a
   queue (add episodes/seasons/series/films, reorder, shuffle, save/load named
   lists, 🎲 theme-random) with **repeat** and **random** toggles and
-  auto-advance. The queue is *shared with the desktop app* — build it on
-  either, play it on both.
+  auto-advance. The queue belongs to the signed-in profile and is shared with
+  that profile on the desktop app — build it on either, play it on both.
 
 Playback is the **native iOS player** over HLS, so you get the real seek bar,
 hours-long pause/resume, fullscreen, AirPlay and Picture-in-Picture. Subtitles
@@ -170,7 +216,9 @@ one-tap burn-in for bitmap subs (PGS/DVD). **Aspect ratio** cycles fit → fill 
 stretch inline; **volume** is the iPhone's hardware buttons / native player
 (iOS doesn't allow web volume sliders). Progress checkpoints to the server, so
 closing Safari mid-episode and reopening — on any device — resumes where you
-left off. On-demand sessions transcode ahead of you; the "TRANSCODING AHEAD"
+left off when signed into the same profile. Browser audio-output selection is
+available where supported; otherwise use system/native routing (including
+AirPlay). On-demand sessions transcode ahead of you; the "TRANSCODING AHEAD"
 pill shows how much is ready.
 
 **From anywhere (Tailscale):** with Tailscale on the host and your phone,
