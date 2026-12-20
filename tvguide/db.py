@@ -157,6 +157,72 @@ CREATE TABLE IF NOT EXISTS watch_positions (
     duration      REAL NOT NULL,
     updated_at    REAL NOT NULL
 );
+
+-- RETROGUIDE profiles are local-filesystem administered. Legacy global resume
+-- positions deliberately remain unassigned; no profile inherits that data.
+CREATE TABLE IF NOT EXISTS accounts (
+    id            INTEGER PRIMARY KEY,
+    name          TEXT NOT NULL,
+    avatar        TEXT NOT NULL DEFAULT '📺',
+    role          TEXT NOT NULL CHECK(role IN ('adult', 'kid')),
+    enabled       INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0, 1)),
+    pin_hash      TEXT,
+    created_at    REAL NOT NULL,
+    archived_at   REAL
+);
+
+CREATE TABLE IF NOT EXISTS account_sessions (
+    token_hash    TEXT PRIMARY KEY,
+    account_id    INTEGER NOT NULL REFERENCES accounts(id),
+    created_at    REAL NOT NULL,
+    expires_at    REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_account_sessions_account
+    ON account_sessions(account_id);
+CREATE INDEX IF NOT EXISTS idx_account_sessions_expiry
+    ON account_sessions(expires_at);
+
+-- Independent account and hashed-client budgets survive server restarts.
+CREATE TABLE IF NOT EXISTS account_auth_attempts (
+    scope         TEXT PRIMARY KEY,
+    failures      INTEGER NOT NULL,
+    window_start  REAL NOT NULL,
+    blocked_until REAL NOT NULL DEFAULT 0
+);
+
+-- An empty designation list is intentional and denies every kid channel.
+CREATE TABLE IF NOT EXISTS kids_channels (
+    channel_slug  TEXT PRIMARY KEY
+);
+
+CREATE TABLE IF NOT EXISTS account_watch_positions (
+    account_id    INTEGER NOT NULL REFERENCES accounts(id),
+    key           TEXT NOT NULL,
+    position      REAL NOT NULL,
+    duration      REAL NOT NULL,
+    updated_at    REAL NOT NULL,
+    PRIMARY KEY(account_id, key)
+);
+
+-- Text-only playback evidence, independent of catalog/media lifetime.
+CREATE TABLE IF NOT EXISTS watch_history (
+    id            INTEGER PRIMARY KEY,
+    account_id    INTEGER NOT NULL REFERENCES accounts(id),
+    key           TEXT NOT NULL,
+    playback_id   TEXT NOT NULL,
+    title         TEXT NOT NULL DEFAULT '',
+    subtitle      TEXT NOT NULL DEFAULT '',
+    channel_slug  TEXT,
+    position      REAL NOT NULL,
+    duration      REAL NOT NULL,
+    event         TEXT NOT NULL,
+    evidence      TEXT NOT NULL,
+    started_at    REAL NOT NULL,
+    updated_at    REAL NOT NULL,
+    UNIQUE(account_id, playback_id, key)
+);
+CREATE INDEX IF NOT EXISTS idx_watch_history_account
+    ON watch_history(account_id, updated_at DESC, id DESC);
 """
 
 

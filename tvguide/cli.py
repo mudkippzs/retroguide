@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import time
 
@@ -146,6 +147,71 @@ def cmd_doctor(args, cfg, conn):
     return 0
 
 
+def cmd_accounts(args, cfg, conn):
+    """Local filesystem access is the sole profile administration authority."""
+    from . import accounts
+    action = args.account_action
+    if action == "list":
+        print(json.dumps(accounts.list_history_accounts(conn), ensure_ascii=False, indent=2))
+    elif action == "add":
+        account_id = accounts.create_account(conn, args.name, args.role, args.avatar)
+        print(json.dumps(accounts.get_account(conn, account_id), ensure_ascii=False))
+    elif action == "update":
+        accounts.update_account(
+            conn, args.id, name=args.name, role=args.role, avatar=args.avatar
+        )
+        print(json.dumps(accounts.get_account(conn, args.id), ensure_ascii=False))
+    elif action in ("enable", "disable"):
+        accounts.set_enabled(conn, args.id, action == "enable")
+        print(f"Account {args.id} {action}d")
+    elif action == "archive":
+        accounts.archive_account(conn, args.id)
+        print(f"Account {args.id} archived; textual history retained")
+    elif action == "reset-pin":
+        accounts.reset_pin(conn, args.id)
+        print(f"Account {args.id} PIN reset; next login requires PIN enrollment")
+    elif action == "history":
+        print(json.dumps(accounts.history(conn, args.id, args.limit), ensure_ascii=False, indent=2))
+
+
+def cmd_kids_channels(args, cfg, conn):
+    from . import accounts
+    if args.kids_action == "list":
+        print(json.dumps(accounts.list_kids_channels(conn), ensure_ascii=False))
+    else:
+        accounts.set_kids_channel(conn, args.slug, args.kids_action == "add")
+        print(f"Kids channel designation {args.kids_action}: {args.slug}")
+
+
+def _account_parsers(sub):
+    """No PIN command-line arguments: enrollment/change belongs to login APIs."""
+    from .accounts import DEFAULT_AVATAR
+    ac = sub.add_parser("accounts", help="local-only profile administration")
+    actions = ac.add_subparsers(dest="account_action", required=True)
+    actions.add_parser("list", help="list profiles, including disabled and archived")
+    add = actions.add_parser("add", help="create a profile awaiting first-login PIN setup")
+    add.add_argument("name")
+    add.add_argument("--role", choices=("adult", "kid"), default="adult")
+    add.add_argument("--avatar", default=DEFAULT_AVATAR)
+    update = actions.add_parser("update", help="update profile text or role")
+    update.add_argument("id", type=int)
+    update.add_argument("--name")
+    update.add_argument("--role", choices=("adult", "kid"))
+    update.add_argument("--avatar")
+    for action in ("enable", "disable", "archive", "reset-pin"):
+        command = actions.add_parser(action)
+        command.add_argument("id", type=int)
+    review = actions.add_parser("history", help="review reported text-only playback history")
+    review.add_argument("id", type=int)
+    review.add_argument("--limit", type=int, default=200)
+    kc = sub.add_parser("kids-channels", help="explicit local-only kids channel designations")
+    kids = kc.add_subparsers(dest="kids_action", required=True)
+    kids.add_parser("list")
+    for action in ("add", "remove"):
+        command = kids.add_parser(action)
+        command.add_argument("slug")
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="retroguide", description="RetroGuide CLI")
     p.add_argument("--config", default=None, help="path to config.toml")
@@ -173,6 +239,7 @@ def main(argv: list[str] | None = None) -> int:
     sv = sub.add_parser("serve", help="stream the live channels to your LAN browser")
     sv.add_argument("--port", type=int, default=None)
     sv.add_argument("--bind", default=None, help="address to listen on (default: config stream.bind)")
+    _account_parsers(sub)
 
     args = p.parse_args(argv)
     from .logsetup import setup_logging
@@ -186,9 +253,17 @@ def main(argv: list[str] | None = None) -> int:
         "enrich": cmd_enrich, "tag": cmd_tag, "schedule": cmd_schedule,
         "blurbs": cmd_blurbs, "stats": cmd_stats, "doctor": cmd_doctor,
         "serve": cmd_serve,
+        "accounts": cmd_accounts, "kids-channels": cmd_kids_channels,
     }
-    rc = dispatch[args.cmd](args, cfg, conn)
-    return int(rc or 0)
+    from .accounts import AccountError
+    try:
+        rc = dispatch[args.cmd](args, cfg, conn)
+        return int(rc or 0)
+    except AccountError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        conn.close()
 
 
 if __name__ == "__main__":
