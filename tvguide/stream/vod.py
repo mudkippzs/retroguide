@@ -35,7 +35,8 @@ log = logging.getLogger("tvguide.stream")
 
 _KEY_RE = re.compile(r"^(ep|film):\d+(\+subs)?$")
 _SEG_RE = re.compile(r"^seg_\d{1,6}\.ts$")
-_SUB_RE = re.compile(r"^sub_\d{1,6}\.vtt$")
+# Keep old warm-session names readable; the integrated HLS muxer uses vN.vtt.
+_SUB_RE = re.compile(r"^(?:sub_|v)\d{1,6}\.vtt$")
 _HLS_TIME = 4               # seconds per segment, matches the live HLS path
 _FIRST_SEG_WAIT = 14        # how long playlist() waits for ffmpeg's first seg
 
@@ -77,22 +78,26 @@ class VodSession:
         pre, post = encode_chain(
             path, transcode=True, subs=burn, tmpdir=str(self.dir) if burn else None,
             normalize_audio=cfg.stream.normalize_audio)
+        # A subtitle-only HLS output fails in ffmpeg's MPEG-TS muxer. Mux
+        # native WebVTT with the A/V rendition so segment boundaries and the
+        # muxer's timestamp adjustments are shared, including nonzero starts.
+        self.has_vtt = not burn and kind == "text"
+        if self.has_vtt:
+            post.remove("-sn")
+            post += ["-map", f"0:s:{si}", "-c:s", "webvtt"]
         cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", *pre,
-               "-i", path, *post,
+               "-i", path, *post]
+        if self.has_vtt:
+            # WebVTT has no X-TIMESTAMP-MAP by default. Keep MPEG-TS on the
+            # same clock instead of adding its usual 1.4s mux delay.
+            cmd += ["-hls_segment_options", "mpegts_copyts=1",
+                    "-hls_subtitle_path", str(self.dir / "s.m3u8")]
+        cmd += [
                "-f", "hls", "-hls_time", str(_HLS_TIME),
                "-hls_playlist_type", "event",
                "-hls_flags", "independent_segments",
                "-hls_segment_filename", str(self.dir / "seg_%05d.ts"),
                str(self.dir / "v.m3u8")]
-        # Native CC: sidecar WebVTT for text subs when we're not burning.
-        if not burn and kind == "text":
-            self.has_vtt = True
-            cmd += ["-map", f"0:s:{si}", "-c:s", "webvtt",
-                    "-f", "hls", "-hls_time", str(_HLS_TIME),
-                    "-hls_playlist_type", "event",
-                    "-hls_flags", "independent_segments",
-                    "-hls_segment_filename", str(self.dir / "sub_%05d.vtt"),
-                    str(self.dir / "s.m3u8")]
         return subprocess.Popen(
             cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             start_new_session=True)

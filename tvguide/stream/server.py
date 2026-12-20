@@ -194,9 +194,9 @@ def _ffmpeg_cmd(path: str, offset: float, duration: float, transcode: bool,
         cmd += ["-ss", f"{offset:.3f}"]
     cmd += ["-i", path]
     if duration > 0:
-        # When subs are burned we use -copyts (so libass stays in sync), which
-        # makes -t measure against absolute timestamps -- use -to(end) instead.
-        cmd += ["-to", f"{offset + duration:.3f}"] if pre else ["-t", f"{duration:.3f}"]
+        # Output timestamps are normalized after caption composition. Limit the
+        # output duration, not a source-clock end time (which extends the slot).
+        cmd += ["-t", f"{duration:.3f}"]
     cmd += post
     cmd += [
         "-movflags", "+frag_keyframe+empty_moov+default_base_moof",

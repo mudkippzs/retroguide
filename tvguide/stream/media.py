@@ -132,7 +132,9 @@ def encode_chain(path: str, transcode: bool, subs: bool,
 
     With ``subs`` off this reproduces the original behaviour exactly. With
     ``subs`` on it burns the English subtitle into the picture (forcing a
-    transcode); ``-copyts`` keeps subs in sync under input seeking.
+    transcode). Keep the source clock through subtitle composition, including
+    the container start offset: libass reads the original subtitle timestamps.
+    Only then reset video to zero, alongside the existing audio reset.
 
     ``normalize_audio`` runs a dynamic loudness filter so rip volumes don't
     jump between programs/channels.
@@ -145,22 +147,27 @@ def encode_chain(path: str, transcode: bool, subs: bool,
         link = _sub_symlink(path, tmpdir)
         return (["-copyts"],
                 ["-map", "0:v:0", "-map", amap + "?", "-sn",
-                 "-vf", f"{VSYNC},subtitles={link}:si={si}",
+                 "-vf", f"{SCALE},subtitles={link}:si={si},setpts=PTS-STARTPTS",
                  *_VENC, *af, *_AENC])
     if kind == "bitmap":
         # Audio must join the filter_complex when we normalize (can't mix
         # -filter_complex video with a separate -af on some ffmpeg builds
         # when maps point at labeled pads).
+        # Don't extend the last video frame to sub2video's distant EOF
+        # sentinel; that produces a phantom multi-day frame in MP4.
+        overlay = "overlay=eof_action=pass:repeatlast=0"
         if normalize_audio:
-            fc = (f"[0:v:0]{VSYNC}[vb];[vb][0:s:{si}]overlay[v];"
+            fc = (f"[0:v:0]{SCALE}[vb];[vb][0:s:{si}]{overlay},"
+                  "setpts=PTS-STARTPTS[v];"
                   f"[{amap}]{ASYNC},{AUDIO_NORM}[a]")
             return (["-copyts"],
                     ["-filter_complex", fc,
                      "-map", "[v]", "-map", "[a]", "-sn", *_VENC, *_AENC])
         return (["-copyts"],
                 ["-filter_complex",
-                 f"[0:v:0]{VSYNC}[vb];[vb][0:s:{si}]overlay[v]",
-                 "-map", "[v]", "-map", amap + "?", "-sn", *_VENC, *_AENC])
+                 f"[0:v:0]{SCALE}[vb];[vb][0:s:{si}]{overlay},"
+                 "setpts=PTS-STARTPTS[v]",
+                 "-map", "[v]", "-map", amap + "?", "-sn", *_VENC, *af, *_AENC])
 
     # No subtitles: original behaviour (+ optional loudness norm).
     post = ["-map", "0:v:0", "-map", amap + "?", "-sn"]

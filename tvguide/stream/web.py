@@ -375,7 +375,7 @@ $('#cc').onclick = () => {
   subsOn = !subsOn;
   localStorage.retro_subs = subsOn ? 'on' : 'off';
   applySubs();
-  if (cur) loadVideo(cur);
+  reloadCaptions();
   toast(subsOn ? 'Subtitles: English' : 'Subtitles off');
 };
 applySubs();
@@ -513,7 +513,7 @@ let hlsPlayer = null;
 let playbackId = null, playbackProgram = null, shiftProgram = null;
 // One generation owns the request, metadata callback and seek polling for a tune.
 // LIVE/new-channel must invalidate all three, not just flip `timeshift` back.
-let mediaGeneration = 0, metadataListener = null, seekTimer = null;
+let mediaGeneration = 0, metadataListener = null, seekTimer = null, pendingSeek = null;
 let mediaReady = false, liveReady = false;
 let seekIntentUntil = 0;
 // HLS also seeks for latency/buffer recovery after `playing`. Only a gesture
@@ -528,6 +528,7 @@ function cancelMediaTransition(){
   if(metadataListener) v.removeEventListener('loadedmetadata', metadataListener);
   metadataListener = null;
   clearTimeout(seekTimer); seekTimer = null;
+  pendingSeek = null;
   clearTimeout(errTimer); errTimer = null;
   shiftBusy = false; mediaReady = false; liveReady = false;
   seekIntentUntil = 0;
@@ -579,33 +580,42 @@ function filePosition(){
 }
 function seekWhenReady(target, pauseAfter, generation){
   const started = Date.now();
+  let waitingNotice = false;
   const tick = () => {
     if(!currentTransition(generation) || !timeshift) return;
     seekTimer = null;
     const ready = v.seekable && v.seekable.length
       && v.seekable.end(v.seekable.length-1) >= Math.max(0, target - 0.25);
-    if(target <= 0 || ready || Date.now() - started > 20000){
+    if(target <= 0 || ready){
       if(target > 0) { try { v.currentTime = target; } catch (e) {} }
       if(!currentTransition(generation)) return;
+      pendingSeek = null;
       if(pauseAfter) v.pause();
       else v.play().catch(()=>{});
       return;
+    }
+    v.pause();
+    if(!waitingNotice && Date.now() - started > 20000){
+      waitingNotice = true;
+      toast('Preparing playback at the selected position');
     }
     seekTimer = setTimeout(tick, 250);
   };
   tick();
 }
-async function enterTimeshift(seekTo, pauseAfter){
+async function enterTimeshift(seekTo, pauseAfter, replace = false){
   if(RetroAccounts.stopped || bingeOn || bingePlay) return;
-  const now = currentProgram();
-  if(!now || !now.id || shiftBusy) return;
+  const now = timeshift && shiftProgram ? shiftProgram : currentProgram();
+  if(!now || !now.id || (shiftBusy && !replace)) return;
   // Capture the live-file offset before changing the interpretation of currentTime.
   const target = Math.max(0, seekTo == null ? filePosition() : seekTo);
+  const wasTimeshift = timeshift, previousProgram = shiftProgram, wasMediaReady = mediaReady;
   const wasLiveReady = liveReady;
   const generation = cancelMediaTransition();
   shiftBusy = true;
   shiftProgram = {...now};
   timeshift = true;
+  pendingSeek = {target, pauseAfter: !!pauseAfter};
   try{
     const r = await fetch('/api/vod/play', {method:'POST',
       headers:{'Content-Type':'application/json'},
@@ -622,10 +632,23 @@ async function enterTimeshift(seekTo, pauseAfter){
     toast(seekTo === 0 ? 'Watching from the beginning' : 'Left the live clock');
   }catch(e){
     if(!currentTransition(generation)) return;
-    timeshift = false;
-    shiftProgram = null; mediaReady = wasLiveReady; liveReady = wasLiveReady;
-    toast('Could not leave the live clock');
+    timeshift = wasTimeshift;
+    pendingSeek = null;
+    shiftProgram = previousProgram; mediaReady = wasMediaReady; liveReady = wasLiveReady;
+    toast(replace ? 'Could not reload captions' : 'Could not leave the live clock');
   }finally{ if(currentTransition(generation)) shiftBusy = false; }
+}
+function reloadCaptions(){
+  const seek = pendingSeek || {target: v.currentTime || 0, pauseAfter: v.paused};
+  if(bingePlay && bingePlay.key){
+    const [kind, id] = bingePlay.key.split('+')[0].split(':');
+    const body = kind === 'ep' ? {episode_id: +id} : {title_id: +id};
+    playBinge({...body, fresh:true}, bingePlay.queueMode, seek);
+  }else if(timeshift && shiftProgram){
+    enterTimeshift(seek.target, seek.pauseAfter, true);
+  }else if(cur){
+    loadVideo(cur);
+  }
 }
 function loadVideo(slug){
   if(RetroAccounts.stopped) return;
@@ -1038,20 +1061,19 @@ async function queueAdd(body){
   try{ await api('/api/queue/add', body); toast('Added to queue'); if(bingeSeg==='queue') renderBinge(); }
   catch(e){ toast('Could not add'); }
 }
-async function playBinge(body, queueMode){
+async function playBinge(body, queueMode, seek = null){
   if(RetroAccounts.stopped) return;
   const generation = cancelMediaTransition();
+  pendingSeek = seek;
   try{
-    const j = await api('/api/vod/play', body);
+    const j = await api('/api/vod/play', {...body, subs: !!subsOn});
     if(!currentTransition(generation)) return;
     playbackId = j.playback_id;
     bingePlay = j; bingePlay.queueMode = !!queueMode;
     timeshift = true;
-    const resume = (!body.fresh && j.position && j.position>30) ? j.position : 0;
-    onMediaMetadata(generation, ()=>{
-      if(resume) v.currentTime = resume;
-      if(currentTransition(generation)) v.play().catch(()=>{});
-    });
+    const resume = seek ? seek.target : ((!body.fresh && j.position && j.position>30) ? j.position : 0);
+    pendingSeek = {target: resume, pauseAfter: !!(seek && seek.pauseAfter)};
+    onMediaMetadata(generation, ()=>seekWhenReady(resume, pendingSeek.pauseAfter, generation));
     attachMedia(j.url);
     toast(j.title);
   }catch(e){ if(currentTransition(generation)) toast(e.status===503 ? 'Server busy' : 'Could not play that'); }

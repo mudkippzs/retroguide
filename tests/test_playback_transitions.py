@@ -35,8 +35,12 @@ def _playback_source(layout: str) -> str:
             _function(script, "playVOD", "async function playQueue")
             + _function(script, "startPlayer", "function postWatch")
             + script[script.index("pv.addEventListener('error'"):script.index("$('#pcc').onclick")]
+            + script[script.index("$('#pcc').onclick"):script.index("function closePlayer")]
             + _function(script, "closePlayer", "$('#pclose').onclick")
         )
+    cc = "$('#cc').onclick" if layout == "desktop" else "$('#vb-cc').onclick"
+    begin = script.index(cc)
+    extras += script[begin:script.index("\n};", begin) + 3]
     stop = script[script.index("RetroAccounts.registerStop"):script.index("(async function init")]
     return block + extras + stop
 
@@ -134,6 +138,7 @@ const RetroAccounts={
 function liveNow(){return 1200;}
 function toast(message){notices.push(message);}
 function applySink(){}
+function applySubs(){}
 function refreshNow(){refreshed++;}
 function renderNow(){}
 function loadGuide(){}
@@ -311,6 +316,64 @@ async function scenario(){
     liveButton();
     respond(network[0],{url:'/vod/stale-binge.m3u8',position:80});await pending;
     assertLive();assert.equal(pv.src,'');
+  }else if(CASE==='cc-live'){
+    $(LAYOUT==='desktop'?'#cc':'#vb-cc').onclick();
+    assertLive();assert.equal(network.length,0);
+    assert.ok(video.src.includes('&subs=1'));
+  }else if(CASE==='cc-paused'||CASE==='cc-playing'||CASE==='cc-slot-boundary'||CASE==='cc-failure'){
+    const pending=enterTimeshift(147,CASE!=='cc-playing');
+    respond(network[0]);await pending;video.metadata();
+    video._time=173;
+    if(CASE==='cc-slot-boundary')CH[0].now={id:99,start:2000,end:3000};
+    $(LAYOUT==='desktop'?'#cc':'#vb-cc').onclick();
+    assert.equal(network.length,2);
+    assert.equal(JSON.parse(network[1].options.body).program_id,1,'CC retains the detached programme');
+    assert.equal(JSON.parse(network[1].options.body).subs,true);
+    if(CASE==='cc-failure'){
+      const source=video.src;
+      network[1].headers.reject(Error('caption variant unavailable'));await flush();
+      assert.equal(timeshift,true);assert.equal(video.src,source);
+      assert.equal(shiftProgram.id,1);assert.equal(video.currentTime,173);
+      assert.equal(video.paused,true);assert.equal(mediaReady,true);
+      return;
+    }
+    respond(network[1]);await flush();video.metadata();
+    assert.equal(timeshift,true);assert.equal(video.currentTime,173);
+    assert.equal(video.paused,CASE!=='cc-playing');
+  }else if(CASE==='cc-pending'||CASE==='cc-metadata'||CASE==='cc-poll'||CASE==='cc-slow'){
+    const pending=enterTimeshift(185,true);
+    if(CASE!=='cc-pending'){
+      respond(network[0]);await pending;
+      if(CASE==='cc-poll'||CASE==='cc-slow'){video.seekable={length:0};video.metadata();}
+    }
+    if(CASE==='cc-slow'){
+      const now=Date.now;Date.now=()=>now()+21000;
+      const timer=[...timers.values()].find(t=>t.delay===250);
+      timer.fn();Date.now=now;
+      assert.equal(video.seeks.length,0,'slow transcodes must not force a clamped, incorrect seek');
+      assert.equal(video.paused,true);
+    }
+    $(LAYOUT==='desktop'?'#cc':'#vb-cc').onclick();
+    assert.equal(network.length,2,'CC supersedes an unfinished caption variant');
+    respond(network[1]);await flush();
+    if(CASE==='cc-pending'){respond(network[0],{url:'/vod/stale.m3u8'});await pending;}
+    video.seekable={length:1,end:()=>1000};video.metadata();
+    assert.equal(video.currentTime,185);assert.equal(video.paused,true);
+    assert.equal(timeshift,true);assert.notEqual(video.src,'/vod/stale.m3u8');
+  }else if(CASE==='cc-vod'){
+    const pending=LAYOUT==='desktop'?playBinge({title_id:10},true):playVOD({title_id:10},true);
+    respond(network[0],{url:'/vod/film.m3u8',key:'film:10',subs:'bitmap'});await pending;
+    const media=LAYOUT==='desktop'?video:pv;
+    media.metadata();media._time=12;media.pause();
+    $(LAYOUT==='desktop'?'#cc':'#pcc').onclick();
+    const req=network.filter(r=>r.path==='/api/vod/play')[1];
+    assert.equal(JSON.parse(req.options.body).title_id,10);
+    assert.equal(JSON.parse(req.options.body).subs,true);
+    respond(req,{url:'/vod/film-subs.m3u8',key:'film:10+subs',subs:'burn',position:0});await flush();
+    media.metadata();
+    assert.equal(media.currentTime,12,'caption reload must not use a stale or thresholded resume');
+    assert.equal(media.paused,true);
+    assert.equal((LAYOUT==='desktop'?bingePlay:cur).queueMode,true);
   }else if(CASE==='retry-cancel'){
     video.error={code:2};video.emit('error');
     const [timerId,timer]=[...timers][0];
@@ -333,6 +396,8 @@ scenario().catch(error=>{console.error(error);process.exitCode=1;});
     "initial-events", "pending-response", "pending-json", "metadata", "seek-poll",
     "rapid-tune", "viewer-seek", "stale-failure", "stop", "sync-metadata",
     "binge-cancel", "binge-response", "retry-cancel", "cc-reload", "pending-stop", "late-internal-seek",
+    "cc-live", "cc-paused", "cc-playing", "cc-slot-boundary", "cc-pending", "cc-metadata", "cc-poll",
+    "cc-vod", "cc-failure", "cc-slow",
 ])
 def test_playback_transition_behavior(tmp_path, layout, hls, case):
     js = tmp_path / "transitions.js"

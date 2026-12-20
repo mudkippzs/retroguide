@@ -149,6 +149,9 @@ automatically provisioned accounts; see [Accounts and kids access](#accounts-and
 
 - **Apple devices** (iPhone/iPad/Mac Safari) get native **HLS**.
 - **Everything else** (Chrome/Firefox/Android) gets a lower-latency MP4 stream.
+- **Captions follow playback:** burned-in captions use the source timeline before
+  the output clock is reset. Changing CC during detached playback preserves the
+  programme, scrub position and paused/playing state instead of returning to live.
 - **From anywhere:** put [Tailscale](https://tailscale.com) on the host and your
   device, then open `http://<host-tailscale-ip>:8722/` — your profile's permitted
   channels and media, scheduled like TV, from another location.

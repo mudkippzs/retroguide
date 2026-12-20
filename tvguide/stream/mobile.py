@@ -407,7 +407,7 @@ let subsOn = localStorage.retro_subs === 'on';
 function applySubs(){ $('#vb-cc').classList.toggle('on', subsOn); }
 $('#vb-cc').onclick = () => {
   subsOn = !subsOn; localStorage.retro_subs = subsOn ? 'on' : 'off';
-  applySubs(); if(curSlug) loadLive(curSlug);
+  applySubs(); reloadCaptions();
   toast(subsOn ? 'Subtitles: English (burned in)' : 'Subtitles off');
 };
 applySubs();
@@ -430,6 +430,7 @@ let timeshift = false, shiftBusy = false, liveLoadWall = 0;
 let hlsPlayer = null;
 let vodHlsPlayer = null, livePlaybackId = null, livePlaybackProgram = null, vodPlaybackId = null, shiftProgram = null;
 let mediaGeneration = 0, metadataListener = null, seekTimer = null, vodMetadataListener = null;
+let pendingSeek = null;
 let vodRetryTimer = null;
 let mediaReady = false, liveReady = false;
 let seekIntentUntil = 0;
@@ -446,6 +447,7 @@ function cancelMediaTransition(){
   if(vodMetadataListener) pv.removeEventListener('loadedmetadata', vodMetadataListener);
   metadataListener = null; vodMetadataListener = null;
   clearTimeout(seekTimer); seekTimer = null;
+  pendingSeek = null;
   clearTimeout(vodRetryTimer); vodRetryTimer = null;
   clearTimeout(errTimer); errTimer = null;
   shiftBusy = false; mediaReady = false; liveReady = false;
@@ -488,34 +490,43 @@ function filePosition(){
   const offsetAtLoad = Math.max(0, liveLoadWall - now.start);
   return offsetAtLoad + (lv.currentTime || 0);
 }
-function seekWhenReady(target, pauseAfter, generation){
+function seekWhenReady(target, pauseAfter, generation, media = lv){
   const started = Date.now();
+  let waitingNotice = false;
   const tick = () => {
-    if(!currentTransition(generation) || !timeshift) return;
+    if(!currentTransition(generation) || (media === lv && !timeshift)) return;
     seekTimer = null;
-    const ready = lv.seekable && lv.seekable.length
-      && lv.seekable.end(lv.seekable.length-1) >= Math.max(0, target - 0.25);
-    if(target <= 0 || ready || Date.now() - started > 20000){
-      if(target > 0) { try { lv.currentTime = target; } catch (e) {} }
+    const ready = media.seekable && media.seekable.length
+      && media.seekable.end(media.seekable.length-1) >= Math.max(0, target - 0.25);
+    if(target <= 0 || ready){
+      if(target > 0) { try { media.currentTime = target; } catch (e) {} }
       if(!currentTransition(generation)) return;
-      if(pauseAfter) lv.pause();
-      else lv.play().catch(()=>{});
+      pendingSeek = null;
+      if(pauseAfter) media.pause();
+      else media.play().catch(()=>{});
       return;
+    }
+    media.pause();
+    if(!waitingNotice && Date.now() - started > 20000){
+      waitingNotice = true;
+      toast('Preparing playback at the selected position');
     }
     seekTimer = setTimeout(tick, 250);
   };
   tick();
 }
-async function enterTimeshift(seekTo, pauseAfter){
+async function enterTimeshift(seekTo, pauseAfter, replace = false){
   if(RetroAccounts.stopped || cur) return;
-  const now = currentProgram();
-  if(!now || !now.id || shiftBusy) return;
+  const now = timeshift && shiftProgram ? shiftProgram : currentProgram();
+  if(!now || !now.id || (shiftBusy && !replace)) return;
   const target = Math.max(0, seekTo == null ? filePosition() : seekTo);
+  const wasTimeshift = timeshift, previousProgram = shiftProgram, wasMediaReady = mediaReady;
   const wasLiveReady = liveReady;
   const generation = cancelMediaTransition();
   shiftBusy = true;
   shiftProgram = {...now};
   timeshift = true;
+  pendingSeek = {target, pauseAfter: !!pauseAfter};
   try{
     const j = await api('/api/vod/play', {program_id: now.id, fresh:true, subs: !!subsOn});
     if(!currentTransition(generation)) return;
@@ -526,10 +537,19 @@ async function enterTimeshift(seekTo, pauseAfter){
     toast(seekTo === 0 ? 'Watching from the beginning' : 'Left the live clock');
   }catch(e){
     if(!currentTransition(generation)) return;
-    timeshift = false;
-    shiftProgram = null; mediaReady = wasLiveReady; liveReady = wasLiveReady;
-    toast('Could not leave the live clock');
+    timeshift = wasTimeshift;
+    pendingSeek = null;
+    shiftProgram = previousProgram; mediaReady = wasMediaReady; liveReady = wasLiveReady;
+    toast(replace ? 'Could not reload captions' : 'Could not leave the live clock');
   }finally{ if(currentTransition(generation)) shiftBusy = false; }
+}
+function reloadCaptions(){
+  const seek = pendingSeek || {target: lv.currentTime || 0, pauseAfter: lv.paused};
+  if(timeshift && shiftProgram){
+    enterTimeshift(seek.target, seek.pauseAfter, true);
+  }else if(curSlug){
+    loadLive(curSlug);
+  }
 }
 function loadLive(slug){
   if(RetroAccounts.stopped) return;
@@ -913,13 +933,13 @@ function keyToBody(key){
   return kind==='ep' ? {episode_id: n} : {title_id: n};
 }
 
-async function playVOD(body, queueMode){
+async function playVOD(body, queueMode, seek = null){
   if(RetroAccounts.stopped) return;
   const generation = cancelMediaTransition();
   try{
     const j = await api('/api/vod/play', body);
     if(!currentTransition(generation)) return;
-    startPlayer(j, !!queueMode, !!body.fresh, generation);
+    startPlayer(j, !!queueMode, !!body.fresh, generation, seek);
   }catch(e){
     if(!currentTransition(generation)) return;
     toast(e.status===503 ? 'Server busy — try again in a moment'
@@ -941,7 +961,7 @@ async function playQueue(){
   playVOD(keyToBody(j.item.key), true);
 }
 
-function startPlayer(j, queueMode, fresh, generation = cancelMediaTransition()){
+function startPlayer(j, queueMode, fresh, generation = cancelMediaTransition(), seek = null){
   if(!currentTransition(generation)) return;
   cur = j; cur.queueMode = queueMode;
   vodPlaybackId=j.playback_id;
@@ -955,13 +975,13 @@ function startPlayer(j, queueMode, fresh, generation = cancelMediaTransition()){
     ccBtn.title = 'Subtitles available (burn-in)'; }
   else { ccBtn.style.display='none'; }
   $('#pwrap').hidden = false;
-  const resume = (!fresh && j.position && j.position>30) ? j.position : 0;
+  const resume = seek ? seek.target : ((!fresh && j.position && j.position>30) ? j.position : 0);
   const listener = () => {
     pv.removeEventListener('loadedmetadata', listener);
     if(vodMetadataListener === listener) vodMetadataListener = null;
     if(!currentTransition(generation) || cur !== j) return;
-    if(resume){ pv.currentTime = resume; toast('Resumed from '+hms(resume)); }
-    if(currentTransition(generation)) pv.play().catch(()=>{});
+    if(resume) toast('Resumed from '+hms(resume));
+    seekWhenReady(resume, !!(seek && seek.pauseAfter), generation, pv);
   };
   vodMetadataListener = listener;
   pv.addEventListener('loadedmetadata', listener);
@@ -1028,7 +1048,7 @@ $('#pcc').onclick = ()=>{
     api('/api/watch', {key: cur.key.split('+')[0], position: pv.currentTime,
       duration: Number.isFinite(pv.duration)?pv.duration:(cur.duration||0),
       playback_id:vodPlaybackId}).catch(()=>{});
-    playVOD(body, cur.queueMode);
+    playVOD(body, cur.queueMode, {target: pv.currentTime || 0, pauseAfter: pv.paused});
     toast('Restarting with subtitles burned in');
   }else{
     toast('Use the iOS player CC menu for subtitles');
