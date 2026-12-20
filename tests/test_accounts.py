@@ -342,6 +342,19 @@ def test_history_default_playback_id_coalesces_and_positions_can_rewind(adb):
     assert a.get_watch(adb, account_id, "live:1") == (100, 0)
 
 
+def test_history_pagination_and_offset_validation(adb):
+    account_id = a.create_account(adb, "History")
+    for i in range(3):
+        a.record_history(adb, account_id, "film:1", playback_id=f"play-{i}")
+    assert len(a.history(adb, account_id, limit=2)) == 2
+    assert len(a.history(adb, account_id, offset=2)) == 1
+    newest = a.history(adb, account_id)[0]["id"]
+    assert len(a.history(adb, account_id, before_id=newest)) == 2
+    for invalid in (-1, True, "2", 2**32):
+        with pytest.raises(a.AccountError):
+            a.history(adb, account_id, offset=invalid)
+
+
 def test_media_evidence_does_not_create_or_erase_resume_progress(adb):
     account_id = a.create_account(adb, "Adult")
     a.record_history(adb, account_id, "film:1", "Movie", duration=100,

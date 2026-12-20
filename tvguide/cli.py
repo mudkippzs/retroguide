@@ -171,7 +171,8 @@ def cmd_accounts(args, cfg, conn):
         accounts.reset_pin(conn, args.id)
         print(f"Account {args.id} PIN reset; next login requires PIN enrollment")
     elif action == "history":
-        print(json.dumps(accounts.history(conn, args.id, args.limit), ensure_ascii=False, indent=2))
+        print(json.dumps(accounts.history(conn, args.id, args.limit, args.offset),
+                         ensure_ascii=False, indent=2))
 
 
 def cmd_kids_channels(args, cfg, conn):
@@ -204,6 +205,8 @@ def _account_parsers(sub):
     review = actions.add_parser("history", help="review reported text-only playback history")
     review.add_argument("id", type=int)
     review.add_argument("--limit", type=int, default=200)
+    review.add_argument("--offset", type=int, default=0,
+                        help="skip already reviewed history rows")
     kc = sub.add_parser("kids-channels", help="explicit local-only kids channel designations")
     kids = kc.add_subparsers(dest="kids_action", required=True)
     kids.add_parser("list")

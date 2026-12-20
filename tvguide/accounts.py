@@ -485,13 +485,23 @@ def record_history(conn, account_id, key, title="", subtitle="", channel_slug=No
             _set_watch(conn, account_id, key, position, duration, now)
 
 
-def history(conn, account_id, limit=200):
+def history(conn, account_id, limit=200, offset=0, *, before_id=None):
     """Text-only review remains available after disabling or archiving a profile."""
     if get_account(conn, account_id) is None:
         raise AccountError("Account not found", 404)
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
         raise AccountError("History limit must be between 1 and 1000")
+    if (isinstance(offset, bool) or not isinstance(offset, int)
+            or not 0 <= offset <= 2**31 - 1):
+        raise AccountError("Invalid history offset")
+    clause = ""
+    params = [account_id]
+    if before_id is not None:
+        _id(before_id)
+        clause = " AND id<?"
+        params.append(before_id)
+    params.extend((limit, offset))
     return [dict(r) for r in conn.execute(
-        "SELECT * FROM watch_history WHERE account_id=? ORDER BY updated_at DESC,id DESC LIMIT ?",
-        (account_id, limit),
+        "SELECT * FROM watch_history WHERE account_id=?" + clause +
+        " ORDER BY id DESC LIMIT ? OFFSET ?", params,
     )]

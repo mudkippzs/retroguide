@@ -223,6 +223,8 @@ CREATE TABLE IF NOT EXISTS watch_history (
 );
 CREATE INDEX IF NOT EXISTS idx_watch_history_account
     ON watch_history(account_id, updated_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_watch_history_cursor
+    ON watch_history(account_id, id DESC);
 """
 
 
