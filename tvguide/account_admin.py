@@ -1,8 +1,9 @@
 """Separate loopback-only operator account app; never mounted by the viewer.
 
-The public origin must belong to a separate operator-ACL-protected Tailscale
-service. This app deliberately does not infer operator authority from a viewer
-cookie, profile role, forwarded identity header, or an additional sign-in form.
+The public origin belongs to the separate WARD Tailscale Serve service. Production
+requires --operator-login: only Serve's replaced Tailscale-User-Login header on
+the direct loopback upstream is trusted. Viewer cookies/roles and alternative
+forwarded identity headers never grant operator authority.
 """
 from __future__ import annotations
 
@@ -40,7 +41,11 @@ def _origin(value):
     return parsed
 
 
-def make_server(*, bind="127.0.0.1", port=0, origin, file=ACCOUNTS_PATH, db_path=DB_PATH):
+def make_server(*, bind="127.0.0.1", port=0, origin, file=ACCOUNTS_PATH, db_path=DB_PATH,
+                operator_login=None):
+    if operator_login is not None:
+        if accounts._text(operator_login, "operator login", 320) != operator_login:
+            raise accounts.AccountError("Invalid operator login")
     if type(port) is not int or not 0 <= port <= 65535:
         raise accounts.AccountError("Invalid account admin listener port")
     try:
@@ -64,6 +69,21 @@ def make_server(*, bind="127.0.0.1", port=0, origin, file=ACCOUNTS_PATH, db_path
             # Do not log request URLs, profile data, PINs, CSRF values or bodies.
             pass
 
+        def parse_request(self):
+            if not super().parse_request():
+                return False
+            # Serve removes client-supplied identity headers and replaces them
+            # using the requesting node's user. This assertion is trusted only
+            # because this listener is loopback-only, directly behind Serve.
+            # Check before dispatch so assets, unknown routes and all methods
+            # share the same identity boundary. Local OS users can probe it.
+            if (operator_login is not None
+                    and self.headers.get_all("Tailscale-User-Login") != [operator_login]):
+                self.close_connection = True
+                self._send(403, {"error": "Tailscale operator identity required"})
+                return False
+            return True
+
         def _send(self, status, data, content_type="application/json"):
             if not isinstance(data, bytes):
                 data = json.dumps(data, ensure_ascii=False).encode()
@@ -82,7 +102,8 @@ def make_server(*, bind="127.0.0.1", port=0, origin, file=ACCOUNTS_PATH, db_path
                 "frame-ancestors 'none'; form-action 'self'",
             )
             self.end_headers()
-            self.wfile.write(data)
+            if self.command != "HEAD":
+                self.wfile.write(data)
 
         def _boundary(self, write=False):
             if self.headers.get_all("Host") != [public.netloc]:
@@ -179,10 +200,15 @@ def main(argv=None):
     parser.add_argument("--port", type=int, required=True, help="registered loopback service port")
     parser.add_argument("--origin", required=True, help="exact operator-only Tailscale HTTPS origin")
     parser.add_argument("--file", type=Path, default=ACCOUNTS_PATH)
+    parser.add_argument(
+        "--operator-login",
+        help="exact Tailscale Serve user login; required in production, omitted only for local development",
+    )
     args = parser.parse_args(argv)
     try:
         # Validate listener/origin before applying any local data.
-        server = make_server(bind=args.bind, port=args.port, origin=args.origin, file=args.file)
+        server = make_server(bind=args.bind, port=args.port, origin=args.origin, file=args.file,
+                             operator_login=args.operator_login)
         try:
             conn = connect()
             try:

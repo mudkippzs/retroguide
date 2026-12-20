@@ -1,0 +1,21 @@
+# WARD (Watcher Account Registry Desk), RetroGuide's separate operator service.
+# Tailscale Serve terminates HTTPS and replaces Tailscale-User-Login before
+# proxying directly to this loopback-only listener. Viewer roles grant no access.
+[Unit]
+Description=RetroGuide WARD account operator (127.0.0.1:8724)
+After=network-online.target
+
+[Service]
+Type=simple
+User=dev
+Group=dev
+WorkingDirectory=/home/dev/Code/tvguide
+# Match retroguide.service: the system interpreter can execute under SELinux,
+# while PYTHONPATH supplies the deployed checkout and Python 3.14 dependencies.
+Environment=PYTHONPATH=/home/dev/Code/tvguide:/home/dev/Code/tvguide/.venv/lib/python3.14/site-packages
+ExecStart=/usr/bin/python3.14 -m tvguide.account_admin --port 8724 --origin https://ward.tail6c6b32.ts.net --file /home/dev/.config/RetroGuide/accounts.json --operator-login mudkippzs@gmail.com
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

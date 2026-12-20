@@ -1,8 +1,11 @@
 """The operator app is separate, exact-origin, revisioned and loopback-only."""
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+import configparser
 import http.client
 import json
+from pathlib import Path
+import shlex
 import threading
 
 import pytest
@@ -13,6 +16,7 @@ from test_accounts import _open
 
 ORIGIN = "https://operator.retroguide.test"
 HOST = "operator.retroguide.test"
+OPERATOR_LOGIN = "mudkippzs@gmail.com"
 
 
 @pytest.fixture
@@ -20,6 +24,21 @@ def operator(local):  # noqa: F811
     conn, path, db = local
     af.sync(conn, path)
     server = admin.make_server(origin=ORIGIN, file=path, db_path=db)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield server, conn, path, db
+    server.shutdown()
+    server.server_close()
+    thread.join(timeout=5)
+
+
+@pytest.fixture
+def protected_operator(local):  # noqa: F811
+    conn, path, db = local
+    af.sync(conn, path)
+    server = admin.make_server(
+        origin=ORIGIN, file=path, db_path=db, operator_login=OPERATOR_LOGIN,
+    )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     yield server, conn, path, db
@@ -84,6 +103,95 @@ def test_loopback_http_is_supported_for_local_operation():
 def test_invalid_listener_port_is_rejected(port):
     with pytest.raises(accounts.AccountError, match="port"):
         admin.make_server(port=port, origin=ORIGIN)
+
+
+@pytest.mark.parametrize("login", ["", " ", " name", "name ", "name\nvalue", 123, False])
+def test_invalid_configured_operator_login_rejected(login):
+    with pytest.raises(accounts.AccountError, match="operator login"):
+        admin.make_server(origin=ORIGIN, operator_login=login)
+
+
+@pytest.mark.parametrize("path", ["/", "/admin.css", "/admin.js", "/api/config", "/unknown"])
+@pytest.mark.parametrize("method", ["GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"])
+def test_operator_identity_required_before_every_route_and_method(
+        protected_operator, path, method, monkeypatch):
+    server, _, file, _ = protected_operator
+    before = file.read_bytes()
+    monkeypatch.setattr(admin, "connect", lambda *_: pytest.fail("Unauthorized storage access"))
+    status, data, headers = request(server, path, method=method)
+    assert status == 403
+    assert b"0123" not in data
+    assert headers["Cache-Control"] == "no-store"
+    assert file.read_bytes() == before
+
+
+@pytest.mark.parametrize("headers", [
+    {"Tailscale-User-Login": ""},
+    {"Tailscale-User-Login": "family@example.test"},
+    {"Tailscale-User-Login": "Mudkippzs@gmail.com"},
+    {"Tailscale-User-Login": OPERATOR_LOGIN + ", " + OPERATOR_LOGIN},
+    {"X-Forwarded-User": OPERATOR_LOGIN, "X-Forwarded-Email": OPERATOR_LOGIN},
+    {"X-Auth-Request-Email": OPERATOR_LOGIN, "Remote-User": OPERATOR_LOGIN},
+    {"Tailscale-User-Name": OPERATOR_LOGIN},
+    {"Tailscale-User-Login": "family@example.test", "X-Forwarded-User": OPERATOR_LOGIN,
+     "X-Forwarded-Host": HOST},
+])
+def test_missing_tagged_or_unapproved_identity_cannot_use_alternative_headers(
+        protected_operator, headers):
+    assert request(protected_operator[0], headers=headers)[0] == 403
+
+
+@pytest.mark.parametrize("second", [OPERATOR_LOGIN, "family@example.test"])
+def test_duplicate_serve_identity_headers_are_denied(protected_operator, second):
+    server = protected_operator[0]
+    client = http.client.HTTPConnection(*server.server_address, timeout=10)
+    try:
+        client.putrequest("GET", "/api/config", skip_host=True)
+        client.putheader("Host", HOST)
+        client.putheader("Tailscale-User-Login", OPERATOR_LOGIN)
+        client.putheader("tailscale-user-login", second)
+        client.endheaders()
+        assert client.getresponse().status == 403
+    finally:
+        client.close()
+
+
+def test_approved_serve_identity_retains_host_origin_csrf_and_crud_checks(protected_operator):
+    server, conn, file, _ = protected_operator
+    identity = {"Tailscale-User-Login": OPERATOR_LOGIN}
+    for path in ("/", "/admin.js", "/admin.css"):
+        assert request(server, path, headers=identity)[0] == 200
+    status, data, _ = request(server, headers={"tailscale-user-login": OPERATOR_LOGIN})
+    assert status == 200
+    current = json.loads(data)
+    assert current["document"]["accounts"][0]["pin"] == "0123"
+    assert request(server, headers={**identity, "Host": "attacker.test"})[0] == 403
+    assert save(server, current)[0] == 403
+    assert save(server, current, headers={**identity, "Origin": "https://attacker.test"})[0] == 403
+    assert save(server, current, headers={**identity, "X-CSRF-Token": ""})[0] == 403
+    current["document"]["accounts"][0]["username"] = "Operator-updated profile"
+    assert save(server, current, headers=identity)[0] == 200
+    assert accounts.get_account(conn, 1)["name"] == "Operator-updated profile"
+    assert json.loads(file.read_text())["accounts"][0]["username"] == "Operator-updated profile"
+
+
+def test_ward_system_unit_requires_explicit_identity_and_matches_viewer_python_environment():
+    root = Path(__file__).resolve().parents[1]
+    unit = configparser.ConfigParser(interpolation=None)
+    viewer = configparser.ConfigParser(interpolation=None)
+    unit.read(root / "deploy" / "retroguide-accounts.service")
+    viewer.read(root / "deploy" / "retroguide.service")
+    service = unit["Service"]
+    assert service["User"] == service["Group"] == "dev"
+    assert service["WorkingDirectory"] == "/home/dev/Code/tvguide"
+    assert service["Environment"] == viewer["Service"]["Environment"]
+    command = shlex.split(service["ExecStart"])
+    assert command == [
+        "/usr/bin/python3.14", "-m", "tvguide.account_admin", "--port", "8724",
+        "--origin", "https://ward.tail6c6b32.ts.net",
+        "--file", "/home/dev/.config/RetroGuide/accounts.json",
+        "--operator-login", OPERATOR_LOGIN,
+    ]
 
 
 def test_operator_page_separate_assets_cleartext_snapshot_and_private_headers(operator):
@@ -273,9 +381,14 @@ def test_operator_entrypoint_syncs_before_serve_and_closes_without_production_ac
         def server_close(self):
             events.append("close")
 
-    monkeypatch.setattr(admin, "make_server", lambda **_: Server())
+    def make_server(**kwargs):
+        assert kwargs["operator_login"] == OPERATOR_LOGIN
+        return Server()
+
+    monkeypatch.setattr(admin, "make_server", make_server)
     monkeypatch.setattr(admin, "connect", lambda: _open(db))
-    args = ["--port", "12345", "--origin", ORIGIN, "--file", str(path)]
+    args = ["--port", "12345", "--origin", ORIGIN, "--file", str(path),
+            "--operator-login", OPERATOR_LOGIN]
     assert admin.main(args) == 0
     assert events == ["serve", "close"]
     assert "0123" not in capsys.readouterr().out

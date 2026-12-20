@@ -4,7 +4,8 @@ RetroGuide has one shared television schedule and separate viewer profiles.
 The local operator provisions accounts; viewers sign in with their own PIN.
 There is no viewer-web signup or account administration, including for adult viewers.
 The [local account file and separate operator app](account-file.md) provide
-readable JSON administration through an independently ACL-protected service.
+readable JSON administration through the separate Tailscale-identity-protected
+W.A.R.D operator service.
 This runbook accompanies the [multi-seat implementation plan](../plans/multi-seat-5693.plan.md).
 
 ## Authority and access

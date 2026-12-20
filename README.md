@@ -162,7 +162,7 @@ Only the local operator can create or administer profiles through a readable
 local JSON file, its sync CLI, or the separate operator-only account webapp.
 There is no signup or administration in the viewer app, even for adult viewers.
 See the [local account file and operator-app runbook](docs/account-file.md) for
-the schema, PIN synchronization, separate Tailscale ACL and launch command.
+the schema, PIN synchronization, WARD's Tailscale operator identity filter and launch command.
 Profile selection, first-use PIN setup, own-PIN changes and switching are viewer
 functions, not administrative access.
 

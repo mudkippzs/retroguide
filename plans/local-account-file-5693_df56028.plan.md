@@ -31,7 +31,7 @@ RECON: `tvguide/accounts.py:257` and `:334` implement enrollment/PIN changes;
 `tvguide/db.py:162` stores profiles, sessions and independent history.
 `tvguide/config.py:10` derives platform-specific application paths but previously
 defined no account configuration file. `docs/accounts.md:104` records the mixed
-day/night ToonWorld schedule. The parent owns issue tracking and production rollout;
+day/night ToonWorld schedule. Issue tracking and production rollout are coordinated separately;
 the worktree starts at `df56028`, not the live checkout.
 
 ## Design rationale
@@ -52,8 +52,8 @@ ambiguous name-based import. Archived IDs are never reusable.
 ## Scope boundaries
 
 No production profiles/PINs, secrets, service restart, registry writes, deployment,
-or main-checkout changes occur here. The parent owns the exact Tailscale service,
-operator ACL, port, three household profiles and hosted URL. The operator surface
+or main-checkout changes occur here. Production provisioning installs the W.A.R.D
+service on loopback port 8724 at `https://ward.tail6c6b32.ts.net`. The operator surface
 has no link in viewer navigation. Customization is persisted and exposed as safe
 profile preferences; this change does not replace existing device-local settings.
 
@@ -88,7 +88,21 @@ an advisory file lock. Legacy administrative mutators fail clearly once JSON is
 authoritative, avoiding divergent state. PINs intentionally remain readable only
 to the operator surface/filesystem; viewer APIs use explicit safe projections.
 
-Verification: 484 full-suite tests passed, including 93 new JSON/operator tests;
-both new modules measured 99% statement coverage. Changed-file lint, JavaScript
-syntax and whitespace gates passed. Six unrelated pre-existing lint findings
-remain unchanged. Hosted browser/ACL acceptance belongs to the parent rollout.
+Verification: 538 full-suite tests passed, including 147 JSON/operator tests;
+the account-file and admin modules measured 99% and 98% statement coverage.
+Changed-file lint, JavaScript syntax, systemd unit validation and whitespace
+gates passed. Six unrelated pre-existing lint findings
+remain unchanged. Hosted browser/identity acceptance is a deployment check.
+
+Follow-up decision: the deployed tailnet grants wildcard network access, so a
+distinct service name does not enforce sole-operator administration. W.A.R.D
+therefore requires the exact configured `Tailscale-User-Login` header before
+dispatching any method or route. Tailscale Serve replaces incoming identity
+headers; its Service HTTP/HTTPS layer-7 proxy supports injecting them, as
+documented in the [Serve identity contract](https://tailscale.com/kb/1312/serve#identity-headers)
+and [Service endpoint documentation](https://tailscale.com/kb/1552/tailscale-services).
+Missing, duplicate, tagged-client and other-user identities are denied. Trust
+is restricted to the direct Serve-to-loopback upstream; local OS processes are
+already administrators. No global tailnet policy, viewer permissions or new
+sign-in workflow changes. `deploy/retroguide-accounts.service` pins the operator
+login and matches the viewer service's system Python 3.14 environment.

@@ -85,28 +85,104 @@ Viewer PIN changes also update this file, not just the verifier in SQLite.
 
 ## Separate operator service
 
-Register a distinct service name and loopback port using the deployment's normal
-registry. Restrict its Tailscale service to operator identities **before exposing
-it**. Regular family viewers are not implied administrators, even if they can
-reach RetroGuide's normal viewer service. There is deliberately no extra app
-password, viewer-role check or new sign-in workflow.
+W.A.R.D (Watcher Account Registry Desk) is RetroGuide's separate operator
+service at **https://ward.tail6c6b32.ts.net**, proxying to **127.0.0.1:8724**.
+Its unit explicitly requires the Tailscale login `mudkippzs@gmail.com` on
+**every route**, including the page, assets and configuration API. A distinct
+tailnet name alone does not restrict access: the existing wildcard tailnet
+network grants remain unchanged. Other family viewers, anonymous requests and
+tagged requesting devices without a user identity receive `403`.
 
-Start it with the assigned port and exact HTTPS origin:
+The existing Tailscale login supplies identity; there is no extra app password,
+sign-in form or viewer-role check. An adult viewer session does not grant
+operator access. Omit `--operator-login` only for local loopback development,
+never from the production unit.
+
+The production entrypoint is:
 
 ```bash
-./.venv/bin/python -m tvguide.account_admin \
-  --bind 127.0.0.1 \
-  --port "$ACCOUNT_ADMIN_PORT" \
-  --origin "$ACCOUNT_ADMIN_ORIGIN" \
-  --file /home/dev/.config/RetroGuide/accounts.json
+/usr/bin/python3.14 -m tvguide.account_admin \
+  --port 8724 \
+  --origin https://ward.tail6c6b32.ts.net \
+  --file /home/dev/.config/RetroGuide/accounts.json \
+  --operator-login mudkippzs@gmail.com
 ```
 
-`ACCOUNT_ADMIN_ORIGIN` is exactly `https://<separate-operator-tailnet-name>`,
-with no trailing slash/path. Use a user/service environment matching the viewer
-database. The listener rejects nonnumeric or nonloopback binds. Configure the
-Tailscale HTTPS proxy to preserve that exact public `Host`; do not serve it below
-a path on the viewer hostname. No forwarded-identity or forwarded-Host header is
-trusted. HTTP origins are accepted only for numeric loopback testing.
+The [system unit](../deploy/retroguide-accounts.service) runs as `dev:dev` in
+`/home/dev/Code/tvguide`, using the same Python 3.14 interpreter and `PYTHONPATH`
+as `retroguide.service`. The listener defaults to loopback and rejects nonnumeric
+or nonloopback binds. The origin has no trailing slash/path. Tailscale Serve must
+preserve the exact public `Host` and proxy directly to this listener; do not put
+another untrusted proxy between Serve and W.A.R.D or mount it on the viewer host.
+HTTP origins are accepted only for numeric loopback testing.
+
+### Tailscale Serve trust contract
+
+[Serve's identity-header documentation](https://tailscale.com/kb/1312/serve#identity-headers)
+states that Serve removes incoming `Tailscale-User-Login`, `Tailscale-User-Name`
+and `Tailscale-User-Profile-Pic` headers to prevent spoofing, then supplies the
+requesting Tailscale user's identity to the local HTTP backend. Tagged
+**requesting devices** have no user headers; the service-host device being
+tagged is normal and does not make an ordinary user's request tagged.
+[Tailscale Services layer-7 endpoints](https://tailscale.com/kb/1552/tailscale-services)
+explicitly support injecting authentication headers for HTTP/HTTPS proxy
+endpoints. Use the existing service registry/publication workflow for the
+`svc:ward` HTTPS layer-7 endpoint, targeting `http://127.0.0.1:8724`.
+Do not use raw TCP forwarding, TUN forwarding or Funnel for this service.
+
+The application accepts exactly one `Tailscale-User-Login` header matching the
+configured login, with no case folding or comma-list parsing. Missing, duplicate
+or unapproved values are denied before HTTP method/route dispatch.
+`X-Forwarded-User`, `X-Forwarded-Email`, `X-Auth-Request-Email`, display names,
+viewer cookies and forwarded Host values are not identity alternatives.
+This header is trusted **only on the direct Serve-to-loopback upstream**; the
+application does not independently authenticate arbitrary header assertions.
+Local OS users/processes can supply the header directly and are already inside
+the local administration boundary. Remote clients cannot obtain operator access
+by forging it through Serve because Serve replaces their supplied value.
+
+### Install and verify
+
+After deploying the committed code and preparing/syncing the actual account
+file, install the unit from the deployed checkout:
+
+```bash
+cd /home/dev/Code/tvguide
+sudo install -m 0644 deploy/retroguide-accounts.service \
+  /etc/systemd/system/retroguide-accounts.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now retroguide-accounts.service
+```
+
+For an already installed unit after an update, use
+`sudo systemctl restart retroguide-accounts.service`. Register/publish W.A.R.D
+through the normal service registry without replacing any global tailnet policy
+or changing existing family/viewer routes.
+
+A direct loopback probe without identity must return `403`:
+
+```bash
+curl -sS -o /dev/null -w '%{http_code}\n' \
+  -H 'Host: ward.tail6c6b32.ts.net' \
+  http://127.0.0.1:8724/api/config
+```
+
+A trusted local operator probe supplies the header and should return `200`
+without printing the readable account document:
+
+```bash
+curl -sS -o /dev/null -w '%{http_code}\n' \
+  -H 'Host: ward.tail6c6b32.ts.net' \
+  -H 'Tailscale-User-Login: mudkippzs@gmail.com' \
+  http://127.0.0.1:8724/api/config
+```
+
+Verify **https://ward.tail6c6b32.ts.net** from a user-owned, untagged Tailscale
+client signed in as the configured operator. Other users and tagged clients
+must get `403`, including when sending a forged operator header. A remote
+operator failure with no header should be investigated as a Serve/proxy identity
+problem, not worked around by removing `--operator-login`. These checks validate
+the deployed Serve path; a forged local probe alone cannot certify it.
 
 The app shows current readable PINs, enabled state, avatars, roles, customization,
 channel identifiers and explicit kids designations. Add/edit/remove changes are
@@ -117,13 +193,9 @@ All responses are `no-store`, unframeable and same-origin; there is no CORS
 permission. Requests must carry the exact configured Host. Writes additionally
 require an exact Origin, a same-origin CSRF token, JSON content type and current
 document etag/revision. A stale tab receives a conflict, not a lost update.
-The CSRF token is not an operator credential; Tailscale's operator ACL is the
-access boundary. The operator-only `/api/config` intentionally exposes PINs;
+The CSRF token is not an operator credential; the exact Tailscale Serve operator
+identity check is the application access boundary. The operator-only `/api/config` intentionally exposes PINs;
 the separate viewer `/api/accounts` does not.
-
-The parent deployment process owns service installation/restarts, naming, ACLs,
-real profile provisioning and the returned hosted URL. This implementation does
-not start or expose a production service.
 
 ## Consistency, retries and recovery
 
@@ -170,14 +242,16 @@ IDs, history retention, role policy, idempotency, readable enrollment/PIN update
 stale-file rejection, concurrent sync, failed publication and crash recovery.
 `tests/test_account_admin.py` exercises the real disposable-data HTTP server,
 CRUD/archive, two-editor conflicts, viewer-PIN conflicts, loopback restriction,
-exact Host/Origin checks, CSRF, framing and request limits. No production
+exact Host/Origin checks, Serve identity checks on every route/method, CSRF,
+framing and request limits. No production
 household PINs/accounts are stored in the repository or provisioned by tests.
 
-The implementation gate passed **484 tests**, including **93 new account-file
+The implementation gate passed **538 tests**, including **147 account-file
 and operator-app tests**, using the full parallel Python 3.12/offscreen command.
-Both new Python modules measured **99% statement coverage**. Changed-file Ruff,
-JavaScript syntax and diff-whitespace checks passed. Repository-wide Ruff retains
+Statement coverage measured **99%** for `account_file.py` and **98%** for
+`account_admin.py`. Changed-file Ruff, JavaScript syntax, systemd unit validation
+and diff-whitespace checks passed. Repository-wide Ruff retains
 six pre-existing errors in untouched files (`enrich/llm.py`, `logsetup.py`,
 `schedule/scheduler.py`, `ui/guide_view.py`, `ui/settings_dialog.py`).
-Production Tailscale ACLs, HTTPS proxy behavior and browser form interactions
+Production Serve identity forwarding, HTTPS proxy behavior and browser form interactions
 remain deployment acceptance checks; automated HTTP tests used disposable data.
